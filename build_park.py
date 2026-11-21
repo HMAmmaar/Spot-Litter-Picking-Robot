@@ -38,50 +38,67 @@ BIN_CATEGORY_MAP: Dict[str, str] = {
     "hazardous": "HAZARDOUS",
 }
 
-# Litter 3D asset catalog (assets/litter/*.obj + *_tex.png)
-# Scales calibrated from actual OBJ bounding boxes so every item is ~17-24cm (Spot-realistic)
+# Litter 3D asset catalog — Photorealistic Google Scanned Objects (assets/litter/gso_*.obj + *_tex.png)
+# Scales calibrated from actual OBJ bounding boxes so every item is ~16-25cm (Spot-realistic)
 LITTER_CATALOG: List[Dict[str, Any]] = [
+    # HAZARDOUS (chemical/medicine bottle + discarded e-waste electronic)
     {
-        "stem": "battery_cell_pack",
-        "obj": "assets/litter/battery_cell_pack.obj",
-        "tex": "assets/litter/battery_cell_pack_tex.png",
+        "stem": "gso_medicine_bottle",
+        "obj": "assets/litter/gso_medicine_bottle.obj",
+        "tex": "assets/litter/gso_medicine_bottle_tex.png",
         "category": "HAZARDOUS",
-        "scale": 3.20,  # 5.5x3.2x2.8cm -> ~17.6x10.2x9.0cm
+        "scale": 1.25,  # 7.3x5.7x17.4cm -> ~9.1x7.1x21.8cm
     },
     {
-        "stem": "plastic_water_bottle",
-        "obj": "assets/litter/plastic_water_bottle.obj",
-        "tex": "assets/litter/plastic_water_bottle_tex.png",
+        "stem": "gso_ewaste_mouse",
+        "obj": "assets/litter/gso_ewaste_mouse.obj",
+        "tex": "assets/litter/gso_ewaste_mouse_tex.png",
+        "category": "HAZARDOUS",
+        "scale": 1.35,  # 10.1x14.6x3.8cm -> ~13.6x19.7x5.1cm
+    },
+    # RECYCLABLE (glass bottle, metal coffee tin, glass coffee jar, cardboard package)
+    {
+        "stem": "gso_glass_bottle",
+        "obj": "assets/litter/gso_glass_bottle.obj",
+        "tex": "assets/litter/gso_glass_bottle_tex.png",
         "category": "RECYCLABLE",
-        "scale": 1.25,  # 7.0x6.9x19.5cm -> ~8.8x8.6x24.4cm
+        "scale": 1.20,  # 6.5x6.2x19.9cm -> ~7.8x7.4x23.9cm
     },
     {
-        "stem": "metal_soda_can",
-        "obj": "assets/litter/metal_soda_can.obj",
-        "tex": "assets/litter/metal_soda_can_tex.png",
+        "stem": "gso_metal_coffee_can",
+        "obj": "assets/litter/gso_metal_coffee_can.obj",
+        "tex": "assets/litter/gso_metal_coffee_can_tex.png",
         "category": "RECYCLABLE",
-        "scale": 1.55,  # 6.6x6.5x12.2cm -> ~10.2x10.1x18.9cm
+        "scale": 1.35,  # 10.3x10.3x14.1cm -> ~13.9x13.9x19.0cm
     },
     {
-        "stem": "glass_jar_bottle",
-        "obj": "assets/litter/glass_jar_bottle.obj",
-        "tex": "assets/litter/glass_jar_bottle_tex.png",
+        "stem": "gso_glass_coffee_jar",
+        "obj": "assets/litter/gso_glass_coffee_jar.obj",
+        "tex": "assets/litter/gso_glass_coffee_jar_tex.png",
         "category": "RECYCLABLE",
-        "scale": 1.40,  # 7.6x7.5x15.5cm -> ~10.6x10.5x21.7cm
+        "scale": 1.20,  # 9.7x7.9x18.6cm -> ~11.6x9.5x22.3cm
     },
     {
-        "stem": "cardboard_box_scrap",
-        "obj": "assets/litter/cardboard_box_scrap.obj",
-        "tex": "assets/litter/cardboard_box_scrap_tex.png",
+        "stem": "gso_cardboard_box",
+        "obj": "assets/litter/gso_cardboard_box.obj",
+        "tex": "assets/litter/gso_cardboard_box_tex.png",
         "category": "RECYCLABLE",
-        "scale": 1.70,  # 14.0x11.0x5.5cm -> ~23.8x18.7x9.4cm
+        "scale": 1.15,  # 21.4x17.5x2.3cm -> ~24.6x20.1x2.6cm
     },
+    # NON_RECYCLABLE (disposable cup + candy bar wrapper)
     {
-        "stem": "paper_crumpled_ball",
-        "obj": "assets/litter/paper_crumpled_ball.obj",
-        "tex": "assets/litter/paper_crumpled_ball_tex.png",
+        "stem": "gso_disposable_cup",
+        "obj": "assets/litter/gso_disposable_cup.obj",
+        "tex": "assets/litter/gso_disposable_cup_tex.png",
         "category": "NON_RECYCLABLE",
-        "scale": 2.10,  # 8.4x8.3x7.5cm -> ~17.6x17.4x15.8cm
+        "scale": 1.65,  # 10.0x10.0x7.2cm -> ~16.5x16.5x11.9cm
+    },
+    {
+        "stem": "gso_candy_wrapper",
+        "obj": "assets/litter/gso_candy_wrapper.obj",
+        "tex": "assets/litter/gso_candy_wrapper_tex.png",
+        "category": "NON_RECYCLABLE",
+        "scale": 1.35,  # 16.8x4.2x1.9cm -> ~22.7x5.7x2.6cm
     },
 ]
 
@@ -1941,12 +1958,14 @@ def build_park(
     n_nonrec = round(num_litter * 0.30)
     n_rec = num_litter - n_haz - n_nonrec
     rec_items = [it for it in LITTER_CATALOG if it["category"] == "RECYCLABLE"]
-    haz_item = next(it for it in LITTER_CATALOG if it["category"] == "HAZARDOUS")
-    nonrec_item = next(it for it in LITTER_CATALOG if it["category"] == "NON_RECYCLABLE")
+    haz_items = [it for it in LITTER_CATALOG if it["category"] == "HAZARDOUS"]
+    nonrec_items = [it for it in LITTER_CATALOG if it["category"] == "NON_RECYCLABLE"]
 
     litter_plan: List[Dict[str, Any]] = []
-    litter_plan.extend([haz_item] * n_haz)
-    litter_plan.extend([nonrec_item] * n_nonrec)
+    for i in range(n_haz):
+        litter_plan.append(haz_items[i % len(haz_items)])
+    for i in range(n_nonrec):
+        litter_plan.append(nonrec_items[i % len(nonrec_items)])
     for i in range(n_rec):
         litter_plan.append(rec_items[i % len(rec_items)])
     litter_rng.shuffle(litter_plan)
