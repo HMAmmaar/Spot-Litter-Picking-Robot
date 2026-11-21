@@ -17,6 +17,14 @@ Standard wheeled cleaning robots struggle with uneven parkland, kerbs, and soft 
 - **Live telemetry dashboard:** Real-time fleet monitoring over ZeroMQ and FastAPI, showing robot positions, task states, backpack loads, deposited counts, and camera feeds.
 - **Optional Isaac Sim support:** Includes a standalone NVIDIA Isaac Sim / Omniverse variant.
 
+## Project Preview
+
+| Highams Park satellite view | MuJoCo litter detection crop |
+|---|---|
+| ![Highams Park satellite view](park_satellite.png) | ![MuJoCo Spot litter detection crop](debug_crops/crop_04_spot_2_litter_11.png) |
+
+The satellite image shows the real park area used as the source map. The crop demonstrates a Spot robot's close-up view of litter in the MuJoCo environment.
+
 ## Requirements
 
 - Python 3.10 or newer
