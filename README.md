@@ -1,135 +1,139 @@
 # Highams Park Spot Litter-Picking Robot
 
-This project builds a full-scale MuJoCo simulation of Highams Park in London and runs a fleet of Boston Dynamics Spot robots that autonomously find, collect, classify, and deposit litter.
+A full-scale MuJoCo simulation of **Highams Park** in East London, running an autonomous fleet of Boston Dynamics Spot robots that locate, collect, classify, and deposit litter across real park terrain.
 
-The repository includes:
+## Why This Project?
 
-- A generated 150 m x 150 m MuJoCo park scene based on OpenStreetMap geometry and DEFRA 1 m LiDAR terrain data.
-- Five or more dynamic Spot robots with four-legged control, arm grasping, backpacks, and A* navigation.
-- Clustered litter assets in hazardous, recyclable, and non-recyclable categories.
-- Sorting bins for each waste category.
-- ZeroMQ telemetry and a FastAPI dashboard for live fleet monitoring.
-- An optional NVIDIA Isaac Sim/Omniverse standalone implementation.
+Highams Park is my local park. Like most busy London green spaces, it sees heavy footfall on weekends and warm days, leaving behind clusters of bottles, cans, wrappers, and occasional hazardous waste scattered across grass, footpaths, and slopes.
 
-## MuJoCo Fleet Simulation
+Standard wheeled cleaning robots struggle with uneven parkland, kerbs, and soft ground. This project explores using a coordinated fleet of legged robots (Boston Dynamics Spot) on real-world topography, combining open geospatial data (OpenStreetMap and DEFRA 1 m LiDAR) with multi-robot task allocation, pathfinding, and live telemetry.
 
-The main supported simulation is the MuJoCo version in `spot_fleet_v7.1/`.
+## Features
 
-```powershell
+- **Real-world 150 m x 150 m park scene:** Generated directly from OpenStreetMap geometry and DEFRA 1 m LiDAR digital terrain model (DTM) data.
+- **Autonomous Spot fleet:** Five or more dynamic Spot robots with four-legged gait control, arm grasping, onboard backpacks, and A* navigation around park obstacles.
+- **Multi-robot task allocation:** Central orchestrator using the Hungarian algorithm to assign litter targets efficiently across the fleet.
+- **Categorised waste and sorting:** Photorealistic litter meshes (Google Scanned Objects) grouped into hazardous, recyclable, and non-recyclable categories with dedicated sorting bins.
+- **Live telemetry dashboard:** Real-time fleet monitoring over ZeroMQ and FastAPI, showing robot positions, task states, backpack loads, deposited counts, and camera feeds.
+- **Optional Isaac Sim support:** Includes a standalone NVIDIA Isaac Sim / Omniverse variant.
+
+## Requirements
+
+- Python 3.10 or newer
+- MuJoCo 4.0
+- NumPy, Pillow
+- SciPy (optional, for terrain smoothing)
+- `rasterio` or `tifffile` (optional, for generating terrain from GeoTIFF)
+- FastAPI, Uvicorn, PyZMQ, and Jinja2 (for the live dashboard)
+
+Install the primary dependencies:
+
+```bash
+python -m pip install mujoco numpy pillow scipy fastapi uvicorn pyzmq jinja2
+```
+
+## Quick Start: MuJoCo Fleet Simulation
+
+The main supported simulation lives in `spot_fleet_v7.1/`. By default, it launches five Spot robots in the interactive MuJoCo viewer:
+
+```bash
 python spot_fleet_v7.1\main.py
 ```
 
-Default settings launch five robots in the interactive MuJoCo viewer.
+### CLI Options
 
-### Headless mode
+Run in headless mode for benchmarking or batch runs:
 
-```powershell
+```bash
 python spot_fleet_v7.1\main.py --headless --steps 3600
 ```
 
-Change the fleet size or simulation speed:
+Adjust fleet size, simulation speed, or disable ZeroMQ telemetry:
 
-```powershell
+```bash
 python spot_fleet_v7.1\main.py --robots 10 --speed 2.0
 python spot_fleet_v7.1\main.py --robots 5 --headless --steps 7200 --no-zmq
 ```
 
-Viewer controls:
+### Viewer Controls
 
 | Key | Action |
-|---|---|
+| --- | --- |
 | `[` / `]` | Cycle between overview and predefined park cameras |
 | `P` | Pause or resume the fleet |
 | `R` | Reset robots and litter |
 
 ## Live Telemetry Dashboard
 
-Start the simulation in one terminal:
+1. Start the simulation in one terminal:
 
-```powershell
+```bash
 python spot_fleet_v7.1\main.py
 ```
 
-Start the dashboard in a second terminal:
+2. Start the dashboard in a second terminal:
 
-```powershell
+```bash
 python -m pip install fastapi uvicorn pyzmq jinja2
 python spot_fleet_v7.1\dashboard.py
 ```
 
-Open <http://127.0.0.1:8000>.
+3. Open `http://127.0.0.1:8000` in your browser.
 
-The dashboard receives live JSON telemetry over ZeroMQ at `tcp://127.0.0.1:5555` and shows robot positions, task states, targets, backpacks, deposited litter, and camera feeds.
+The dashboard subscribes to live JSON telemetry over ZeroMQ at `tcp://127.0.0.1:5555` and displays robot positions, task states, active targets, backpack contents, deposited litter counts, and camera feeds.
 
 ## Building or Regenerating the Park
 
-The repository already contains generated park assets, so park generation is not required for normal simulation runs.
+Pre-generated park assets are already included in the repository, so you do not need to run the builder for normal simulation runs.
 
-To regenerate the scene:
+To regenerate the scene from the raw mapping data:
 
-```powershell
+```bash
 python -m pip install numpy pillow scipy
 python build_park.py
 ```
 
-Optional LiDAR raster support:
+For optional LiDAR raster support:
 
-```powershell
+```bash
 python -m pip install rasterio
 ```
 
-Generation options:
+### Generation Options
 
-```powershell
+```bash
 python build_park.py --litter 56 --tex-size 2048 --hfield-res 257
 python build_park.py --mapping-dir "mapping data" --osm "mapping data\highams_park.osm"
 ```
 
-The generator discovers OSM and DEFRA DTM files under `mapping data/`. It produces:
+The generator automatically discovers OSM and DEFRA DTM files under `mapping data/` and outputs:
 
 - `park.xml`
-- `park_heightfield.npy`
-- `park_heightfield.json`
+- `park_heightfield.npy` and `park_heightfield.json`
 - `park_litter.json`
 - `park_bins.json`
 - `park_obstacles.json`
 - `park_satellite.png`
-- `park_ground_tex.png`, when enabled by the generator
+- `park_ground_tex.png` (when enabled)
 
 ## Litter Assets
 
-The Google Scanned Objects litter meshes can be downloaded with:
+Download and extract the Google Scanned Objects litter meshes into `assets/litter/`:
 
-```powershell
+```bash
 python download_gso_litter.py
 ```
 
-Downloaded assets are stored in `assets/litter/`. They cover:
+The downloaded assets cover three waste categories:
 
-- **HAZARDOUS**: medicine bottle and electronic waste
-- **RECYCLABLE**: glass bottle, metal can, glass jar, and cardboard box
-- **NON_RECYCLABLE**: disposable cup and candy wrapper
-
-## Requirements
-
-- Python 3.10 or newer
-- MuJoCo 4.0
-- NumPy
-- Pillow
-- SciPy, optional for terrain smoothing
-- rasterio or tifffile, optional for generating terrain from a GeoTIFF
-- FastAPI, Uvicorn, PyZMQ, and Jinja2 for the dashboard
-
-Install the primary MuJoCo dependencies:
-
-```powershell
-python -m pip install mujoco numpy pillow scipy fastapi uvicorn pyzmq jinja2
-```
+- **HAZARDOUS:** Medicine bottle, electronic waste
+- **RECYCLABLE:** Glass bottle, metal can, glass jar, cardboard box
+- **NON_RECYCLABLE:** Disposable cup, candy wrapper
 
 ## Repository Layout
 
 | Path | Purpose |
-|---|---|
+| --- | --- |
 | `build_park.py` | Generates the MuJoCo park scene and JSON asset metadata |
 | `download_gso_litter.py` | Downloads and extracts Google Scanned Objects litter meshes |
 | `park.xml` | Generated MuJoCo scene |
@@ -137,53 +141,45 @@ python -m pip install mujoco numpy pillow scipy fastapi uvicorn pyzmq jinja2
 | `park_litter.json` | Generated litter positions and categories |
 | `park_bins.json` | Sorting-bin locations |
 | `park_obstacles.json` | Park boundaries and obstacle geometry |
-| `mapping data/` | OSM and DEFRA LiDAR inputs |
+| `mapping data/` | OpenStreetMap and DEFRA LiDAR inputs |
 | `assets/litter/` | Photorealistic litter meshes and textures |
 | `mujoco_menagerie/` | Third-party MuJoCo robot assets, including Spot |
-| `spot_fleet_v7.1/` | MuJoCo fleet controller and dashboard |
+| `spot_fleet_v7.1/` | MuJoCo fleet controller and live dashboard |
 
-## Key Fleet Components
+### Key Fleet Components (`spot_fleet_v7.1/`)
 
-- `spot_fleet_v7.1/main.py` - interactive and headless simulation entry point
-- `spot_fleet_v7.1/environment.py` - scene assembly, terrain sampling, and obstacle map
-- `spot_fleet_v7.1/robot.py` - Spot gait, navigation, arm motion, and litter state machine
-- `spot_fleet_v7.1/orchestrator.py` - Hungarian task assignment and ZeroMQ publishing
-- `spot_fleet_v7.1/dashboard.py` - live FastAPI/SSE dashboard
-- `spot_fleet_v7.1/spot_config.py` - robot count, capacity, workspace paths, and model settings
-- `spot_fleet_v7.1/spot_fleet_standalone.py` - NVIDIA Isaac Sim/Omniverse standalone variant
-
-Robot, camera, and simulation settings can be changed in `spot_fleet_v7.1/spot_config.py`.
+- `main.py`: Interactive and headless simulation entry point.
+- `environment.py`: Scene assembly, terrain sampling, and obstacle map.
+- `robot.py`: Spot gait, A* navigation, arm motion, and litter-picking state machine.
+- `orchestrator.py`: Hungarian task assignment and ZeroMQ telemetry publishing.
+- `dashboard.py`: Live FastAPI / Server-Sent Events (SSE) dashboard.
+- `spot_config.py`: Robot count, backpack capacity, camera presets, workspace paths, and model settings.
+- `spot_fleet_standalone.py`: NVIDIA Isaac Sim / Omniverse standalone variant.
 
 ## Optional Isaac Sim Version
 
-`spot_fleet_v7.1/spot_fleet_standalone.py` is written for NVIDIA Isaac Sim's Script Editor. Open that file in Isaac Sim, run it, and then press the Isaac Sim `PLAY` button.
+`spot_fleet_v7.1/spot_fleet_standalone.py` is built for NVIDIA Isaac Sim's Script Editor. Open the file inside Isaac Sim, execute it, and press **PLAY**.
 
-This variant uses the Isaac Sim/Omniverse Python environment and requires Isaac Sim modules such as `omni.usd`, `pxr`, and `carb`; it is separate from the standard MuJoCo entry point.
+This variant runs inside the Isaac Sim / Omniverse Python environment and requires Isaac Sim modules (`omni.usd`, `pxr`, `carb`). It is completely separate from the standard MuJoCo entry point.
 
 ## Troubleshooting
 
 **MuJoCo viewer does not open**
+Upgrade MuJoCo and test a short headless run to verify the physics backend:
 
-```powershell
+```bash
 python -m pip install --upgrade mujoco
 python spot_fleet_v7.1\main.py --headless --steps 60
 ```
 
 **Missing generated park files**
-
-Run `python build_park.py` from the repository root. The builder is designed to discover the OSM and LiDAR assets inside `mapping data/`.
+Run `python build_park.py` from the repository root. The builder automatically discovers the OSM and LiDAR files inside `mapping data/`.
 
 **Missing Boston Dynamics Spot model**
-
-The MuJoCo runner expects:
-
-```text
-mujoco_menagerie\boston_dynamics_spot\spot_arm.xml
-```
+Ensure the MuJoCo Menagerie Spot asset is present at:
+`mujoco_menagerie\boston_dynamics_spot\spot_arm.xml`
 
 **Dashboard is not updating**
-
-- Keep the MuJoCo simulation running.
-- Verify the dashboard is listening on port `8000`.
-- Verify port `5555` is available.
-- Start with `python spot_fleet_v7.1\main.py --no-zmq` only if telemetry is deliberately not required.
+- Confirm the MuJoCo simulation is actively running.
+- Check that the dashboard is listening on port `8000` and port `5555` is free for ZeroMQ.
+- Only pass `--no-zmq` to `main.py` if you intentionally want to disable telemetry.
