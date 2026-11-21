@@ -1,0 +1,10 @@
+WARNING Sat Nov 21 16:10:13 2026: Attach conflict when attaching 'spot' to 'highams_park', policy is 'warning'
+impratio: parent has 1 (default), child has 100, keeping parent value
+integrator: parent has 0 (default), child has 3, keeping parent value
+cone: parent has 0 (default), child has 1, keeping parent value
+
+WARNING Sat Nov 21 16:10:13 2026: Attach conflict when attaching 'spot' to 'highams_park', policy is 'warning'
+impratio: parent has 1 (default), child has 100, keeping parent value
+integrator: parent has 0 (default), child has 3, keeping parent value
+cone: parent has 0 (default), child has 1, keeping parent value
+

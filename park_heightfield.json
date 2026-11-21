@@ -1,0 +1,19 @@
+{
+  "file": "park_heightfield.npy",
+  "row_order": "north_to_south",
+  "nrow": 129,
+  "ncol": 129,
+  "xmin": -75.0,
+  "xmax": 75.0,
+  "ymin": -75.0,
+  "ymax": 75.0,
+  "z_min": -0.36,
+  "z_max": 7.71943,
+  "z_lake": 0.0,
+  "world_size_m": 150.0,
+  "raw_span_m": 465.0,
+  "scale": 0.322581,
+  "center_lat": 51.61075,
+  "center_lon": 0.0117,
+  "source": "defra_lidar_1m:TQ39se_DTM_1m.tif"
+}

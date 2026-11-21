@@ -1,11 +1,23 @@
 #!/usr/bin/env python3
 """
-build_park.py — Parse OpenStreetMap (.osm) data for Highams Park and generate a
-clean, Spot-ready MuJoCo MJCF XML environment (park.xml).
+build_park.py — Full-Scale 3D MuJoCo 4.0 Highams Park Builder (OSM + DEFRA 1m LiDAR DTM)
+
+Builds a clean, true 1:1 full-scale 3D MuJoCo representation of Highams Park strictly
+clipped to the real park boundary from `mapping data/*.osm` and real 3D elevation from
+the DEFRA 1m LiDAR DTM `.tif` in `mapping data/`. Does NOT use any raw satellite photo.
+
+Exports:
+  - park.xml               : MuJoCo 4.0 MJCF with full-scale 3D <hfield> & matte stylized texture
+  - park_ground_tex.png    : 2048x2048 procedural satellite-style OSM top-down map texture
+  - park_heightfield.npy   : float32 (nrow, ncol) world elevation grid (north-to-south)
+  - park_heightfield.json  : heightfield bounds, resolution, z_min/z_max/z_lake metadata
+  - park_litter.json       : 50-60 clustered, walkable, terrain-snapped litter items
+  - park_bins.json         : 15 colour-coded sorting bins (5 hubs x 3 categories)
+  - park_obstacles.json    : park boundary polygons, full lake polygons/circles, woodland/fences/props
 
 Usage:
     python build_park.py
-    python build_park.py --osm highams_park.osm --out park.xml --size 90
+    python build_park.py --litter 56 --tex-size 2048
 """
 
 from __future__ import annotations
@@ -17,19 +29,29 @@ import random
 import xml.etree.ElementTree as ET
 from collections import deque
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter
+
+Image.MAX_IMAGE_PIXELS = None
+
+try:
+    from scipy import ndimage as _scipy_ndimage
+    _HAS_SCIPY = True
+except ImportError:
+    _scipy_ndimage = None
+    _HAS_SCIPY = False
 
 Point2D = Tuple[float, float]
 Segment2D = Tuple[Point2D, Point2D]
 
-# Default crop centered on the iconic southern heart of Highams Park:
-# Highams Park Boating Lake (with wooded island & pier), Boat Center,
-# Humphry's Cafe & seating plaza, playground, woodland, and footpaths.
-DEFAULT_CENTER_LAT = 51.60971
-DEFAULT_CENTER_LON = 0.01105
-DEFAULT_RAW_SPAN_M = 270.0   # 270m x 270m real-world crop
-DEFAULT_WORLD_SIZE_M = 90.0  # Scaled cleanly to 90m x 90m for Spot simulation
-DEFAULT_NUM_LITTER = 40      # 35-45 litter items across clustered park zones
+DEFAULT_MAPPING_DIR = Path("mapping data")
+DEFAULT_NUM_LITTER = 56          # 50-60 clustered litter items across walkable park areas
+DEFAULT_TEX_SIZE = 2048          # Crisp 2048x2048 procedural stylized satellite texture
+DEFAULT_HFIELD_MAX_RES = 257     # High-resolution non-square <hfield> (~3.9m grid spacing)
+DEFAULT_PARK_MARGIN_M = 28.0     # Clean muted framing border around full park silhouette
+LAKE_WATER_Z = 0.0               # Flat Highams Park Lake surface datum in MuJoCo world meters
 
 # Map internal bin style keys to canonical fleet/AI categories
 BIN_CATEGORY_MAP: Dict[str, str] = {
@@ -38,73 +60,110 @@ BIN_CATEGORY_MAP: Dict[str, str] = {
     "hazardous": "HAZARDOUS",
 }
 
-# Litter 3D asset catalog — Photorealistic Google Scanned Objects (assets/litter/gso_*.obj + *_tex.png)
-# Scales calibrated from actual OBJ bounding boxes so every item is ~16-25cm (Spot-realistic)
+# Photorealistic Google Scanned Objects litter catalog (assets/litter/gso_*.obj + *_tex.png)
 LITTER_CATALOG: List[Dict[str, Any]] = [
-    # HAZARDOUS (chemical/medicine bottle + discarded e-waste electronic)
     {
         "stem": "gso_medicine_bottle",
         "obj": "assets/litter/gso_medicine_bottle.obj",
         "tex": "assets/litter/gso_medicine_bottle_tex.png",
         "category": "HAZARDOUS",
-        "scale": 1.25,  # 7.3x5.7x17.4cm -> ~9.1x7.1x21.8cm
+        "scale": 1.25,
     },
     {
         "stem": "gso_ewaste_mouse",
         "obj": "assets/litter/gso_ewaste_mouse.obj",
         "tex": "assets/litter/gso_ewaste_mouse_tex.png",
         "category": "HAZARDOUS",
-        "scale": 1.35,  # 10.1x14.6x3.8cm -> ~13.6x19.7x5.1cm
+        "scale": 1.35,
     },
-    # RECYCLABLE (glass bottle, metal coffee tin, glass coffee jar, cardboard package)
     {
         "stem": "gso_glass_bottle",
         "obj": "assets/litter/gso_glass_bottle.obj",
         "tex": "assets/litter/gso_glass_bottle_tex.png",
         "category": "RECYCLABLE",
-        "scale": 1.20,  # 6.5x6.2x19.9cm -> ~7.8x7.4x23.9cm
+        "scale": 1.20,
     },
     {
         "stem": "gso_metal_coffee_can",
         "obj": "assets/litter/gso_metal_coffee_can.obj",
         "tex": "assets/litter/gso_metal_coffee_can_tex.png",
         "category": "RECYCLABLE",
-        "scale": 1.35,  # 10.3x10.3x14.1cm -> ~13.9x13.9x19.0cm
+        "scale": 1.35,
     },
     {
         "stem": "gso_glass_coffee_jar",
         "obj": "assets/litter/gso_glass_coffee_jar.obj",
         "tex": "assets/litter/gso_glass_coffee_jar_tex.png",
         "category": "RECYCLABLE",
-        "scale": 1.20,  # 9.7x7.9x18.6cm -> ~11.6x9.5x22.3cm
+        "scale": 1.20,
     },
     {
         "stem": "gso_cardboard_box",
         "obj": "assets/litter/gso_cardboard_box.obj",
         "tex": "assets/litter/gso_cardboard_box_tex.png",
         "category": "RECYCLABLE",
-        "scale": 1.15,  # 21.4x17.5x2.3cm -> ~24.6x20.1x2.6cm
+        "scale": 1.15,
     },
-    # NON_RECYCLABLE (disposable cup + candy bar wrapper)
     {
         "stem": "gso_disposable_cup",
         "obj": "assets/litter/gso_disposable_cup.obj",
         "tex": "assets/litter/gso_disposable_cup_tex.png",
         "category": "NON_RECYCLABLE",
-        "scale": 1.65,  # 10.0x10.0x7.2cm -> ~16.5x16.5x11.9cm
+        "scale": 1.65,
     },
     {
         "stem": "gso_candy_wrapper",
         "obj": "assets/litter/gso_candy_wrapper.obj",
         "tex": "assets/litter/gso_candy_wrapper_tex.png",
         "category": "NON_RECYCLABLE",
-        "scale": 1.35,  # 16.8x4.2x1.9cm -> ~22.7x5.7x2.6cm
+        "scale": 1.35,
     },
 ]
 
 
 # ---------------------------------------------------------------------------
-# 2D Geometry Utilities (pure Python, no external GIS dependencies)
+# Auto-Discovery of OSM & DEFRA LiDAR DTM inside `mapping data/`
+# ---------------------------------------------------------------------------
+
+def discover_mapping_assets(
+    mapping_dir: Path,
+    osm_override: Optional[Path] = None,
+) -> Dict[str, Optional[Path]]:
+    """
+    Scan `mapping data/` recursively for the `.osm` file and DEFRA 1m LiDAR DTM
+    `.tif` (+ sibling `.tfw`). Raw satellite photos are intentionally ignored.
+    """
+    found: Dict[str, Optional[Path]] = {
+        "osm": None,
+        "dtm_tif": None,
+        "dtm_tfw": None,
+    }
+    if osm_override is not None and osm_override.exists():
+        found["osm"] = osm_override
+
+    if mapping_dir.exists() and mapping_dir.is_dir():
+        all_files = sorted(mapping_dir.rglob("*"))
+        if found["osm"] is None:
+            osm_files = [p for p in all_files if p.is_file() and p.suffix.lower() == ".osm"]
+            if osm_files:
+                osm_files.sort(key=lambda p: (0 if "highams" in p.name.lower() else 1, -p.stat().st_size))
+                found["osm"] = osm_files[0]
+
+        tif_files = [p for p in all_files if p.is_file() and p.suffix.lower() in (".tif", ".tiff")]
+        if tif_files:
+            tif_files.sort(key=lambda p: (0 if "dtm" in p.name.lower() else 1, -p.stat().st_size))
+            found["dtm_tif"] = tif_files[0]
+            tfw_cand = found["dtm_tif"].with_suffix(".tfw")
+            if tfw_cand.exists():
+                found["dtm_tfw"] = tfw_cand
+
+    if found["osm"] is None and Path("highams_park.osm").exists():
+        found["osm"] = Path("highams_park.osm")
+    return found
+
+
+# ---------------------------------------------------------------------------
+# 2D Geometry Utilities
 # ---------------------------------------------------------------------------
 
 def signed_area(poly: Sequence[Point2D]) -> float:
@@ -118,7 +177,6 @@ def signed_area(poly: Sequence[Point2D]) -> float:
 
 
 def clean_polygon(poly: Sequence[Point2D], eps: float = 1e-3) -> List[Point2D]:
-    """Remove duplicate consecutive vertices and closing duplicate."""
     if not poly:
         return []
     out: List[Point2D] = []
@@ -131,7 +189,6 @@ def clean_polygon(poly: Sequence[Point2D], eps: float = 1e-3) -> List[Point2D]:
 
 
 def point_in_polygon(pt: Point2D, poly: Sequence[Point2D]) -> bool:
-    """Ray-casting point-in-polygon test."""
     x, y = pt
     inside = False
     n = len(poly)
@@ -156,15 +213,24 @@ def point_to_segment_dist(pt: Point2D, a: Point2D, b: Point2D) -> float:
     if len_sq < 1e-12:
         return math.hypot(px - ax, py - ay)
     t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / len_sq))
-    proj_x = ax + t * dx
-    proj_y = ay + t * dy
-    return math.hypot(px - proj_x, py - proj_y)
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def point_to_polygon_edge_dist(pt: Point2D, poly: Sequence[Point2D]) -> float:
+    n = len(poly)
+    if n < 2:
+        return float("inf")
+    best = float("inf")
+    for i in range(n):
+        d = point_to_segment_dist(pt, poly[i], poly[(i + 1) % n])
+        if d < best:
+            best = d
+    return best
 
 
 def nearest_point_on_segments(
     pt: Point2D, segments: Sequence[Segment2D]
 ) -> Tuple[float, Point2D, Tuple[float, float]]:
-    """Return (distance, closest_point, unit_tangent) across all segments."""
     best_dist = float("inf")
     best_pt = pt
     best_tan = (1.0, 0.0)
@@ -186,82 +252,9 @@ def nearest_point_on_segments(
     return best_dist, best_pt, best_tan
 
 
-def clip_segment_to_box(
-    p0: Point2D, p1: Point2D, xmin: float, ymin: float, xmax: float, ymax: float
-) -> Optional[Segment2D]:
-    """Liang-Barsky line segment clipping to axis-aligned box."""
-    x0, y0 = p0
-    x1, y1 = p1
-    dx, dy = x1 - x0, y1 - y0
-    t0, t1 = 0.0, 1.0
-    for p, q in (
-        (-dx, x0 - xmin),
-        (dx, xmax - x0),
-        (-dy, y0 - ymin),
-        (dy, ymax - y0),
-    ):
-        if abs(p) < 1e-12:
-            if q < 0:
-                return None
-        else:
-            r = q / p
-            if p < 0:
-                if r > t1:
-                    return None
-                if r > t0:
-                    t0 = r
-            else:
-                if r < t0:
-                    return None
-                if r < t1:
-                    t1 = r
-    return ((x0 + t0 * dx, y0 + t0 * dy), (x0 + t1 * dx, y0 + t1 * dy))
-
-
-def clip_polygon_to_box(
-    poly: Sequence[Point2D], xmin: float, ymin: float, xmax: float, ymax: float
-) -> List[Point2D]:
-    """Sutherland-Hodgman polygon clipping against an axis-aligned rectangle."""
-    def clip_edge(pts: List[Point2D], inside_fn, intersect_fn) -> List[Point2D]:
-        if not pts:
-            return []
-        res: List[Point2D] = []
-        prev = pts[-1]
-        prev_in = inside_fn(prev)
-        for curr in pts:
-            curr_in = inside_fn(curr)
-            if curr_in:
-                if not prev_in:
-                    res.append(intersect_fn(prev, curr))
-                res.append(curr)
-            elif prev_in:
-                res.append(intersect_fn(prev, curr))
-            prev = curr
-            prev_in = curr_in
-        return res
-
-    def ix_x(a: Point2D, b: Point2D, xval: float) -> Point2D:
-        dx = b[0] - a[0]
-        t = 0.0 if abs(dx) < 1e-12 else (xval - a[0]) / dx
-        return (xval, a[1] + t * (b[1] - a[1]))
-
-    def ix_y(a: Point2D, b: Point2D, yval: float) -> Point2D:
-        dy = b[1] - a[1]
-        t = 0.0 if abs(dy) < 1e-12 else (yval - a[1]) / dy
-        return (a[0] + t * (b[0] - a[0]), yval)
-
-    pts = clean_polygon(poly)
-    pts = clip_edge(pts, lambda p: p[0] >= xmin, lambda a, b: ix_x(a, b, xmin))
-    pts = clip_edge(pts, lambda p: p[0] <= xmax, lambda a, b: ix_x(a, b, xmax))
-    pts = clip_edge(pts, lambda p: p[1] >= ymin, lambda a, b: ix_y(a, b, ymin))
-    pts = clip_edge(pts, lambda p: p[1] <= ymax, lambda a, b: ix_y(a, b, ymax))
-    return clean_polygon(pts)
-
-
 def _point_in_triangle(p: Point2D, a: Point2D, b: Point2D, c: Point2D) -> bool:
     def sign(p1: Point2D, p2: Point2D, p3: Point2D) -> float:
         return (p1[0] - p3[0]) * (p2[1] - p3[1]) - (p2[0] - p3[0]) * (p1[1] - p3[1])
-
     d1 = sign(p, a, b)
     d2 = sign(p, b, c)
     d3 = sign(p, c, a)
@@ -271,20 +264,16 @@ def _point_in_triangle(p: Point2D, a: Point2D, b: Point2D, c: Point2D) -> bool:
 
 
 def triangulate_polygon(poly: Sequence[Point2D]) -> Tuple[List[Point2D], List[Tuple[int, int, int]]]:
-    """Ear-clipping triangulation for a simple 2D polygon. Returns CCW vertices + triangle indices."""
     pts = clean_polygon(poly)
     if len(pts) < 3:
         return [], []
     if signed_area(pts) < 0:
         pts = list(reversed(pts))
 
-    # Remove strictly collinear vertices
     filtered: List[Point2D] = []
     n = len(pts)
     for i in range(n):
-        a = pts[(i - 1) % n]
-        b = pts[i]
-        c = pts[(i + 1) % n]
+        a, b, c = pts[(i - 1) % n], pts[i], pts[(i + 1) % n]
         cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
         if abs(cross) > 1e-7:
             filtered.append(b)
@@ -296,34 +285,26 @@ def triangulate_polygon(poly: Sequence[Point2D]) -> Tuple[List[Point2D], List[Tu
     triangles: List[Tuple[int, int, int]] = []
     guard = 0
     max_iters = len(indices) * len(indices) + 50
-
     while len(indices) > 3 and guard < max_iters:
         guard += 1
         ear_found = False
         m = len(indices)
         for i in range(m):
-            ia = indices[(i - 1) % m]
-            ib = indices[i]
-            ic = indices[(i + 1) % m]
+            ia, ib, ic = indices[(i - 1) % m], indices[i], indices[(i + 1) % m]
             a, b, c = pts[ia], pts[ib], pts[ic]
             cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
             if cross <= 1e-9:
                 continue
-            contains_other = False
-            for j in range(m):
-                ij = indices[j]
-                if ij in (ia, ib, ic):
-                    continue
-                if _point_in_triangle(pts[ij], a, b, c):
-                    contains_other = True
-                    break
-            if not contains_other:
-                triangles.append((ia, ib, ic))
-                indices.pop(i)
-                ear_found = True
-                break
+            if any(
+                indices[j] not in (ia, ib, ic) and _point_in_triangle(pts[indices[j]], a, b, c)
+                for j in range(m)
+            ):
+                continue
+            triangles.append((ia, ib, ic))
+            indices.pop(i)
+            ear_found = True
+            break
         if not ear_found:
-            # Fallback for near-degenerate vertex: clip most convex remaining vertex
             best_i = 0
             best_cross = -1e18
             for i in range(m):
@@ -340,52 +321,37 @@ def triangulate_polygon(poly: Sequence[Point2D]) -> Tuple[List[Point2D], List[Tu
 
     if len(indices) == 3:
         triangles.append((indices[0], indices[1], indices[2]))
-
     return pts, triangles
 
 
 def make_prism_mesh_data(
     poly: Sequence[Point2D], z_bottom: float, z_top: float
 ) -> Optional[Tuple[str, str]]:
-    """Build inline MJCF vertex and face strings for a closed 3D extruded polygon prism."""
     pts, tris = triangulate_polygon(poly)
     if len(pts) < 3 or not tris:
         return None
     n = len(pts)
-    verts: List[str] = []
-    # Bottom ring: 0..n-1, Top ring: n..2n-1
-    for x, y in pts:
-        verts.append(f"{x:.4f} {y:.4f} {z_bottom:.4f}")
-    for x, y in pts:
-        verts.append(f"{x:.4f} {y:.4f} {z_top:.4f}")
-
+    verts = [f"{x:.4f} {y:.4f} {z_bottom:.4f}" for x, y in pts] + [
+        f"{x:.4f} {y:.4f} {z_top:.4f}" for x, y in pts
+    ]
     faces: List[str] = []
-    # Top faces (+Z normal, CCW)
     for a, b, c in tris:
         faces.append(f"{n + a} {n + b} {n + c}")
-    # Bottom faces (-Z normal, CW viewed from +Z)
     for a, b, c in tris:
         faces.append(f"{a} {c} {b}")
-    # Perimeter walls (outward normals)
     for i in range(n):
         j = (i + 1) % n
         faces.append(f"{i} {j} {n + j}")
         faces.append(f"{i} {n + j} {n + i}")
-
     return "  ".join(verts), "  ".join(faces)
 
 
 def polygon_obb(poly: Sequence[Point2D]) -> Tuple[float, float, float, float, float]:
-    """
-    Compute an oriented bounding box (cx, cy, width, depth, yaw_rad) for a 2D polygon
-    by testing alignment along every polygon edge and selecting minimum area.
-    """
     pts = clean_polygon(poly)
     if len(pts) < 3:
         cx = sum(p[0] for p in pts) / max(1, len(pts))
         cy = sum(p[1] for p in pts) / max(1, len(pts))
         return cx, cy, 1.0, 1.0, 0.0
-
     best_area = float("inf")
     best = (0.0, 0.0, 1.0, 1.0, 0.0)
     n = len(pts)
@@ -402,187 +368,51 @@ def polygon_obb(poly: Sequence[Point2D]) -> Tuple[float, float, float, float, fl
         minx, maxx = min(rx), max(rx)
         miny, maxy = min(ry), max(ry)
         w, h = maxx - minx, maxy - miny
-        area = w * h
-        if area < best_area:
-            best_area = area
+        if w * h < best_area:
+            best_area = w * h
             rcx, rcy = 0.5 * (minx + maxx), 0.5 * (miny + maxy)
             c2, s2 = math.cos(ang), math.sin(ang)
-            cx = rcx * c2 - rcy * s2
-            cy = rcx * s2 + rcy * c2
-            best = (cx, cy, w, h, ang)
-    return best
-
-
-def lookat_xyaxes(pos: Tuple[float, float, float], target: Tuple[float, float, float]) -> str:
-    """Compute MuJoCo camera xyaxes string pointing from pos toward target (Z-up)."""
-    fx = target[0] - pos[0]
-    fy = target[1] - pos[1]
-    fz = target[2] - pos[2]
-    fn = math.sqrt(fx * fx + fy * fy + fz * fz)
-    fx, fy, fz = fx / fn, fy / fn, fz / fn
-
-    # Right = forward x world_up(0, 0, 1)
-    rx, ry, rz = fy, -fx, 0.0
-    rn = math.hypot(rx, ry)
-    if rn < 1e-6:
-        rx, ry, rz = 1.0, 0.0, 0.0
-    else:
-        rx, ry, rz = rx / rn, ry / rn, 0.0
-
-    # Camera Up = right x forward
-    ux = ry * fz - rz * fy
-    uy = rz * fx - rx * fz
-    uz = rx * fy - ry * fx
-    un = math.sqrt(ux * ux + uy * uy + uz * uz)
-    ux, uy, uz = ux / un, uy / un, uz / un
-
-    return f"{rx:.5f} {ry:.5f} {rz:.5f} {ux:.5f} {uy:.5f} {uz:.5f}"
-
-
-def yaw_to_quat(yaw: float) -> str:
-    """Convert Z-axis yaw (radians) to MuJoCo quaternion 'w x y z'."""
-    return f"{math.cos(0.5 * yaw):.5f} 0 0 {math.sin(0.5 * yaw):.5f}"
-
-
-def point_to_polygon_edge_dist(pt: Point2D, poly: Sequence[Point2D]) -> float:
-    """Minimum Euclidean distance from pt to any edge of closed polygon poly."""
-    n = len(poly)
-    if n < 2:
-        return float("inf")
-    best = float("inf")
-    for i in range(n):
-        d = point_to_segment_dist(pt, poly[i], poly[(i + 1) % n])
-        if d < best:
-            best = d
+            best = (rcx * c2 - rcy * s2, rcx * s2 + rcy * c2, w, h, ang)
     return best
 
 
 def obb_corners(cx: float, cy: float, width: float, depth: float, yaw: float) -> List[Point2D]:
-    """Return the 4 CCW world-space corner points of an oriented bounding box."""
     hx, hy = width * 0.5, depth * 0.5
     c, s = math.cos(yaw), math.sin(yaw)
-    local = [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)]
-    return [(cx + lx * c - ly * s, cy + lx * s + ly * c) for lx, ly in local]
+    return [(cx + lx * c - ly * s, cy + lx * s + ly * c) for lx, ly in ((-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy))]
 
 
 def point_in_obb(
     pt: Point2D, cx: float, cy: float, half_x: float, half_y: float, yaw: float, margin: float = 0.0
 ) -> bool:
-    """Check if pt lies inside an oriented bounding box expanded by margin."""
-    dx = pt[0] - cx
-    dy = pt[1] - cy
+    dx, dy = pt[0] - cx, pt[1] - cy
     c, s = math.cos(-yaw), math.sin(-yaw)
     lx = dx * c - dy * s
     ly = dx * s + dy * c
     return abs(lx) <= (half_x + margin) and abs(ly) <= (half_y + margin)
 
 
-def build_reachable_grid(
-    half: float,
-    obstacles: Dict[str, Any],
-    resolution: float = 1.0,
-    robot_radius: float = 0.55,
-    lake_buffer: float = 1.5,
-    start_xy: Point2D = (0.0, 0.0),
-) -> Tuple[int, float, Set[Tuple[int, int]]]:
-    """
-    Flood-fill (BFS) from start_xy over a 2D navigation grid built directly from
-    obstacles so we can guarantee 100% of spawned litter is A*-reachable by Spot.
-    """
-    n_cells = int(round((2.0 * half) / resolution))
-
-    def cell_to_xy(ix: int, iy: int) -> Point2D:
-        return (-half + (ix + 0.5) * resolution, -half + (iy + 0.5) * resolution)
-
-    def xy_to_cell(x: float, y: float) -> Tuple[int, int]:
-        ix = int(math.floor((x + half) / resolution))
-        iy = int(math.floor((y + half) / resolution))
-        return max(0, min(n_cells - 1, ix)), max(0, min(n_cells - 1, iy))
-
-    lake_polys = [lp["polygon"] for lp in obstacles["lake_polygons"]]
-    stream_segs = obstacles["stream_segments"]
-    poly_obs = [p["polygon"] for p in obstacles["polygons"]]
-    box_obs = obstacles["boxes"]
-    circle_obs = obstacles["circles"]
-
-    blocked: Set[Tuple[int, int]] = set()
-    border_margin = robot_radius + 0.4
-    for ix in range(n_cells):
-        for iy in range(n_cells):
-            pt = cell_to_xy(ix, iy)
-            x, y = pt
-            if abs(x) > half - border_margin or abs(y) > half - border_margin:
-                blocked.add((ix, iy))
-                continue
-            hit = False
-            for lp in lake_polys:
-                if point_in_polygon(pt, lp) or point_to_polygon_edge_dist(pt, lp) < lake_buffer:
-                    hit = True
-                    break
-            if hit:
-                blocked.add((ix, iy))
-                continue
-            for st in stream_segs:
-                if point_to_segment_dist(pt, tuple(st["p0"]), tuple(st["p1"])) < st["half_width"] + robot_radius:
-                    hit = True
-                    break
-            if hit:
-                blocked.add((ix, iy))
-                continue
-            for po in poly_obs:
-                if point_in_polygon(pt, po) or point_to_polygon_edge_dist(pt, po) < robot_radius:
-                    hit = True
-                    break
-            if hit:
-                blocked.add((ix, iy))
-                continue
-            for bo in box_obs:
-                if point_in_obb(pt, bo["x"], bo["y"], bo["half_x"], bo["half_y"], bo["yaw"], margin=robot_radius):
-                    hit = True
-                    break
-            if hit:
-                blocked.add((ix, iy))
-                continue
-            for co in circle_obs:
-                if math.hypot(x - co["x"], y - co["y"]) < co["radius"] + robot_radius:
-                    hit = True
-                    break
-            if hit:
-                blocked.add((ix, iy))
-
-    start_cell = xy_to_cell(start_xy[0], start_xy[1])
-    reachable: Set[Tuple[int, int]] = set()
-    if start_cell in blocked:
-        return n_cells, resolution, reachable
-
-    q: deque[Tuple[int, int]] = deque([start_cell])
-    reachable.add(start_cell)
-    nbrs = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
-    while q:
-        cx, cy = q.popleft()
-        for dx, dy in nbrs:
-            nx, ny = cx + dx, cy + dy
-            if 0 <= nx < n_cells and 0 <= ny < n_cells:
-                nxt = (nx, ny)
-                if nxt not in reachable and nxt not in blocked:
-                    # Prevent diagonal corner-cutting across blocked cells
-                    if dx != 0 and dy != 0 and ((cx + dx, cy) in blocked or (cx, cy + dy) in blocked):
-                        continue
-                    reachable.add(nxt)
-                    q.append(nxt)
-
-    return n_cells, resolution, reachable
+def lookat_xyaxes(pos: Tuple[float, float, float], target: Tuple[float, float, float]) -> str:
+    fx, fy, fz = target[0] - pos[0], target[1] - pos[1], target[2] - pos[2]
+    fn = math.sqrt(fx * fx + fy * fy + fz * fz)
+    fx, fy, fz = fx / fn, fy / fn, fz / fn
+    rx, ry, rz = fy, -fx, 0.0
+    rn = math.hypot(rx, ry)
+    rx, ry = (1.0, 0.0) if rn < 1e-6 else (rx / rn, ry / rn)
+    ux = ry * fz - rz * fy
+    uy = rz * fx - rx * fz
+    uz = rx * fy - ry * fx
+    un = math.sqrt(ux * ux + uy * uy + uz * uz)
+    return f"{rx:.5f} {ry:.5f} 0.00000 {ux / un:.5f} {uy / un:.5f} {uz / un:.5f}"
 
 
-# ---------------------------------------------------------------------------
-# OSM Parsing & Way Stitching
-# ---------------------------------------------------------------------------
+def yaw_to_quat(yaw: float) -> str:
+    return f"{math.cos(0.5 * yaw):.5f} 0 0 {math.sin(0.5 * yaw):.5f}"
+
 
 def stitch_way_chains(way_node_lists: List[List[str]]) -> List[List[str]]:
-    """Stitch open OSM multipolygon member ways into closed rings."""
     chains = [list(w) for w in way_node_lists if len(w) >= 2]
     rings: List[List[str]] = []
-
     while chains:
         curr = chains.pop(0)
         changed = True
@@ -590,100 +420,684 @@ def stitch_way_chains(way_node_lists: List[List[str]]) -> List[List[str]]:
             changed = False
             for idx, cand in enumerate(chains):
                 if curr[-1] == cand[0]:
-                    curr.extend(cand[1:])
-                    chains.pop(idx)
-                    changed = True
-                    break
+                    curr.extend(cand[1:]); chains.pop(idx); changed = True; break
                 if curr[-1] == cand[-1]:
-                    curr.extend(reversed(cand[:-1]))
-                    chains.pop(idx)
-                    changed = True
-                    break
+                    curr.extend(reversed(cand[:-1])); chains.pop(idx); changed = True; break
                 if curr[0] == cand[-1]:
-                    curr = cand[:-1] + curr
-                    chains.pop(idx)
-                    changed = True
-                    break
+                    curr = cand[:-1] + curr; chains.pop(idx); changed = True; break
                 if curr[0] == cand[0]:
-                    curr = list(reversed(cand[1:])) + curr
-                    chains.pop(idx)
-                    changed = True
-                    break
+                    curr = list(reversed(cand[1:])) + curr; chains.pop(idx); changed = True; break
         rings.append(curr)
     return rings
 
 
-def parse_osm(osm_path: Path, lat0: float, lon0: float, scale: float):
-    """Parse OSM XML and project all nodes into local scaled (x, y) meters."""
-    tree = ET.parse(osm_path)
-    root = tree.getroot()
+# ---------------------------------------------------------------------------
+# Geospatial Conversion (WGS84 -> OSGB36) & Real 3D Terrain Heightfield
+# ---------------------------------------------------------------------------
 
-    cos_lat0 = math.cos(math.radians(lat0))
-    m_per_deg_lon = 111320.0 * cos_lat0
+def wgs84_to_osgb36(lat_deg: float, lon_deg: float) -> Tuple[float, float]:
+    """WGS84 (lat, lon) -> OSGB36 British National Grid (Easting, Northing) in meters."""
+    lat = math.radians(lat_deg)
+    lon = math.radians(lon_deg)
+
+    a1, b1 = 6378137.0, 6356752.3141
+    e2_1 = 1.0 - (b1 * b1) / (a1 * a1)
+    sin_lat, cos_lat = math.sin(lat), math.cos(lat)
+    sin_lon, cos_lon = math.sin(lon), math.cos(lon)
+    nu1 = a1 / math.sqrt(1.0 - e2_1 * sin_lat * sin_lat)
+    x1 = nu1 * cos_lat * cos_lon
+    y1 = nu1 * cos_lat * sin_lon
+    z1 = (1.0 - e2_1) * nu1 * sin_lat
+
+    tx, ty, tz = -446.448, 125.157, -542.060
+    s = 20.4894e-6
+    rx = math.radians(-0.1502 / 3600.0)
+    ry = math.radians(-0.2470 / 3600.0)
+    rz = math.radians(-0.8421 / 3600.0)
+    x2 = tx + (1.0 + s) * x1 - rz * y1 + ry * z1
+    y2 = ty + rz * x1 + (1.0 + s) * y1 - rx * z1
+    z2 = tz - ry * x1 + rx * y1 + (1.0 + s) * z1
+
+    a2, b2 = 6377563.396, 6356256.909
+    e2_2 = 1.0 - (b2 * b2) / (a2 * a2)
+    p = math.hypot(x2, y2)
+    lat2 = math.atan2(z2, p * (1.0 - e2_2))
+    for _ in range(8):
+        nu2 = a2 / math.sqrt(1.0 - e2_2 * math.sin(lat2) ** 2)
+        lat2 = math.atan2(z2 + e2_2 * nu2 * math.sin(lat2), p)
+    lon2 = math.atan2(y2, x2)
+
+    F0 = 0.9996012717
+    lat0, lon0 = math.radians(49.0), math.radians(-2.0)
+    N0, E0 = -100000.0, 400000.0
+    n = (a2 - b2) / (a2 + b2)
+    n2, n3 = n * n, n * n * n
+
+    sin_phi, cos_phi, tan_phi = math.sin(lat2), math.cos(lat2), math.tan(lat2)
+    nu = a2 * F0 / math.sqrt(1.0 - e2_2 * sin_phi * sin_phi)
+    rho = a2 * F0 * (1.0 - e2_2) / ((1.0 - e2_2 * sin_phi * sin_phi) ** 1.5)
+    eta2 = nu / rho - 1.0
+
+    Ma = (1.0 + n + 1.25 * n2 + 1.25 * n3) * (lat2 - lat0)
+    Mb = (3.0 * n + 3.0 * n2 + 2.625 * n3) * math.sin(lat2 - lat0) * math.cos(lat2 + lat0)
+    Mc = (1.875 * n2 + 1.875 * n3) * math.sin(2.0 * (lat2 - lat0)) * math.cos(2.0 * (lat2 + lat0))
+    Md = (35.0 / 24.0) * n3 * math.sin(3.0 * (lat2 - lat0)) * math.cos(3.0 * (lat2 + lat0))
+    M = b2 * F0 * (Ma - Mb + Mc - Md)
+
+    I = M + N0
+    II = (nu / 2.0) * sin_phi * cos_phi
+    III = (nu / 24.0) * sin_phi * (cos_phi ** 3) * (5.0 - tan_phi ** 2 + 9.0 * eta2)
+    IIIA = (nu / 720.0) * sin_phi * (cos_phi ** 5) * (61.0 - 58.0 * tan_phi ** 2 + tan_phi ** 4)
+    IV = nu * cos_phi
+    V = (nu / 6.0) * (cos_phi ** 3) * (nu / rho - tan_phi ** 2)
+    VI = (nu / 120.0) * (cos_phi ** 5) * (
+        5.0 - 18.0 * tan_phi ** 2 + tan_phi ** 4 + 14.0 * eta2 - 58.0 * (tan_phi ** 2) * eta2
+    )
+
+    dlon = lon2 - lon0
+    return (
+        E0 + IV * dlon + V * (dlon ** 3) + VI * (dlon ** 5),
+        I + II * (dlon ** 2) + III * (dlon ** 4) + IIIA * (dlon ** 6),
+    )
+
+
+def _gaussian_smooth_2d(arr: np.ndarray, sigma: float = 1.0) -> np.ndarray:
+    if sigma <= 0.0:
+        return arr.copy()
+    if _HAS_SCIPY and _scipy_ndimage is not None:
+        return _scipy_ndimage.gaussian_filter(arr, sigma=sigma, mode="nearest").astype(np.float32)
+    radius = max(1, int(math.ceil(3.0 * sigma)))
+    kx = np.arange(-radius, radius + 1, dtype=np.float32)
+    kernel = np.exp(-0.5 * (kx / sigma) ** 2)
+    kernel /= kernel.sum()
+    padded = np.pad(arr, ((0, 0), (radius, radius)), mode="edge")
+    tmp = np.apply_along_axis(lambda row: np.convolve(row, kernel, mode="valid"), 1, padded)
+    padded2 = np.pad(tmp, ((radius, radius), (0, 0)), mode="edge")
+    return np.apply_along_axis(lambda col: np.convolve(col, kernel, mode="valid"), 0, padded2).astype(np.float32)
+
+
+def _read_dtm_raster(
+    tif_path: Path, tfw_path: Optional[Path]
+) -> Optional[Tuple[np.ndarray, float, float, float, float]]:
+    try:
+        import rasterio  # type: ignore
+        with rasterio.open(str(tif_path)) as src:
+            arr = src.read(1).astype(np.float32)
+            t = src.transform
+            dx, dy = float(t.a), float(t.e)
+            e0, n0 = float(t.c) + 0.5 * dx, float(t.f) + 0.5 * dy
+            if src.nodata is not None:
+                arr[arr == src.nodata] = np.nan
+            return arr, dx, dy, e0, n0
+    except Exception:
+        pass
+
+    tfw_vals: Optional[Tuple[float, float, float, float]] = None
+    if tfw_path is not None and tfw_path.exists():
+        lines = [float(ln.strip()) for ln in tfw_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if len(lines) >= 6:
+            tfw_vals = (lines[0], lines[3], lines[4], lines[5])
+
+    try:
+        import tifffile  # type: ignore
+        arr = tifffile.imread(str(tif_path)).astype(np.float32)
+        if tfw_vals is not None:
+            return arr, tfw_vals[0], tfw_vals[1], tfw_vals[2], tfw_vals[3]
+    except Exception:
+        pass
+
+    if tfw_vals is not None:
+        try:
+            arr = np.array(Image.open(tif_path), dtype=np.float32)
+            return arr, tfw_vals[0], tfw_vals[1], tfw_vals[2], tfw_vals[3]
+        except Exception:
+            pass
+    return None
+
+
+class TerrainField:
+    """
+    Non-square 2D heightfield matching MuJoCo `<hfield>` convention:
+      - `heights`: float32 `(nrow, ncol)` in world meters
+      - `row = 0` is `y = ymax` (North), `row = nrow - 1` is `y = ymin` (South)
+      - `col = 0` is `x = xmin` (West),  `col = ncol - 1` is `x = xmax` (East)
+    """
+
+    def __init__(
+        self,
+        heights: np.ndarray,
+        xmin: float,
+        xmax: float,
+        ymin: float,
+        ymax: float,
+        z_lake: float,
+        source: str,
+    ) -> None:
+        self.heights = np.asarray(heights, dtype=np.float32)
+        self.nrow, self.ncol = self.heights.shape
+        self.xmin, self.xmax = float(xmin), float(xmax)
+        self.ymin, self.ymax = float(ymin), float(ymax)
+        self.z_lake = float(z_lake)
+        self.source = source
+        self.z_min = float(np.min(self.heights))
+        self.z_max = float(np.max(self.heights))
+        if self.z_max - self.z_min < 1e-4:
+            self.z_max = self.z_min + 0.1
+
+        dx = (self.xmax - self.xmin) / max(1, self.ncol - 1)
+        dy = (self.ymax - self.ymin) / max(1, self.nrow - 1)
+        gy, gx = np.gradient(self.heights, dy, dx)
+        self.slope_deg = np.degrees(np.arctan(np.hypot(gx, gy))).astype(np.float32)
+
+    def get_height(self, x: float, y: float) -> float:
+        u = (x - self.xmin) / (self.xmax - self.xmin) * (self.ncol - 1)
+        v = (self.ymax - y) / (self.ymax - self.ymin) * (self.nrow - 1)
+        u = max(0.0, min(float(self.ncol - 1), u))
+        v = max(0.0, min(float(self.nrow - 1), v))
+        c0, r0 = int(math.floor(u)), int(math.floor(v))
+        c1, r1 = min(self.ncol - 1, c0 + 1), min(self.nrow - 1, r0 + 1)
+        fc, fr = u - c0, v - r0
+        return (
+            float(self.heights[r0, c0]) * (1.0 - fc) * (1.0 - fr)
+            + float(self.heights[r0, c1]) * fc * (1.0 - fr)
+            + float(self.heights[r1, c0]) * (1.0 - fc) * fr
+            + float(self.heights[r1, c1]) * fc * fr
+        )
+
+    def get_slope_deg(self, x: float, y: float) -> float:
+        u = (x - self.xmin) / (self.xmax - self.xmin) * (self.ncol - 1)
+        v = (self.ymax - y) / (self.ymax - self.ymin) * (self.nrow - 1)
+        c = max(0, min(self.ncol - 1, int(round(u))))
+        r = max(0, min(self.nrow - 1, int(round(v))))
+        return float(self.slope_deg[r, c])
+
+    def normalized_elevation_string(self) -> str:
+        span = self.z_max - self.z_min
+        norm = np.clip((self.heights - self.z_min) / span, 0.0, 1.0)
+        return " ".join(f"{float(v):.5f}" for v in norm.ravel())
+
+
+def rasterize_polygons_mask(
+    polys: Sequence[Sequence[Point2D]],
+    xmin: float,
+    xmax: float,
+    ymin: float,
+    ymax: float,
+    nrow: int,
+    ncol: int,
+) -> np.ndarray:
+    """Fast PIL-based rasterization of world polygons onto a `(nrow, ncol)` north-to-south bool mask."""
+    im = Image.new("L", (ncol, nrow), 0)
+    draw = ImageDraw.Draw(im)
+    sx = (ncol - 1) / max(1e-6, xmax - xmin)
+    sy = (nrow - 1) / max(1e-6, ymax - ymin)
+    for poly in polys:
+        if len(poly) < 3:
+            continue
+        pts = [((x - xmin) * sx, (ymax - y) * sy) for x, y in poly]
+        draw.polygon(pts, fill=1)
+    return np.asarray(im, dtype=bool)
+
+
+def build_terrain_field(
+    xmin: float,
+    xmax: float,
+    ymin: float,
+    ymax: float,
+    center_lat: float,
+    center_lon: float,
+    park_mask_polys: Sequence[Sequence[Point2D]],
+    lake_outers: Sequence[Sequence[Point2D]],
+    lake_islands: Sequence[Sequence[Point2D]],
+    dtm_tif: Optional[Path],
+    dtm_tfw: Optional[Path],
+    max_res: int = DEFAULT_HFIELD_MAX_RES,
+) -> TerrainField:
+    """
+    Build the full-scale 1:1 3D terrain heightfield from DEFRA 1m LiDAR DTM
+    (falling back to a smooth lakeside hillside if unavailable).
+    """
+    span_x = xmax - xmin
+    span_y = ymax - ymin
+    if span_y >= span_x:
+        nrow = max_res
+        ncol = max(65, int(round(max_res * (span_x / span_y))) | 1)
+    else:
+        ncol = max_res
+        nrow = max(65, int(round(max_res * (span_y / span_x))) | 1)
+
     m_per_deg_lat = 110540.0
+    m_per_deg_lon = 111320.0 * math.cos(math.radians(center_lat))
 
-    nodes_xy: Dict[str, Point2D] = {}
-    node_tags: Dict[str, Dict[str, str]] = {}
-    for n in root.findall("node"):
-        nid = n.attrib["id"]
-        lat = float(n.attrib["lat"])
-        lon = float(n.attrib["lon"])
-        x = (lon - lon0) * m_per_deg_lon * scale
-        y = (lat - lat0) * m_per_deg_lat * scale
-        nodes_xy[nid] = (x, y)
-        tags = {t.attrib["k"]: t.attrib["v"] for t in n.findall("tag")}
-        if tags:
-            node_tags[nid] = tags
+    lats = center_lat + np.linspace(ymax, ymin, nrow, dtype=np.float64) / m_per_deg_lat
+    lons = center_lon + np.linspace(xmin, xmax, ncol, dtype=np.float64) / m_per_deg_lon
 
-    ways: Dict[str, Tuple[List[str], Dict[str, str]]] = {}
-    for w in root.findall("way"):
-        wid = w.attrib["id"]
-        nds = [nd.attrib["ref"] for nd in w.findall("nd")]
-        tags = {t.attrib["k"]: t.attrib["v"] for t in w.findall("tag")}
-        ways[wid] = (nds, tags)
+    in_lake = rasterize_polygons_mask(lake_outers, xmin, xmax, ymin, ymax, nrow, ncol)
+    in_island = rasterize_polygons_mask(lake_islands, xmin, xmax, ymin, ymax, nrow, ncol)
+    water_only = in_lake & (~in_island)
 
-    relations: Dict[str, Tuple[List[Tuple[str, str, str]], Dict[str, str]]] = {}
-    for r in root.findall("relation"):
-        rid = r.attrib["id"]
-        members = [
-            (m.attrib["type"], m.attrib["ref"], m.attrib.get("role", ""))
-            for m in r.findall("member")
-        ]
-        tags = {t.attrib["k"]: t.attrib["v"] for t in r.findall("tag")}
-        relations[rid] = (members, tags)
+    raw_grid: Optional[np.ndarray] = None
+    source = "procedural_fallback"
 
-    return nodes_xy, node_tags, ways, relations
+    if dtm_tif is not None and dtm_tif.exists():
+        loaded = _read_dtm_raster(dtm_tif, dtm_tfw)
+        if loaded is not None:
+            dtm_arr, dx_t, dy_t, e0_px, n0_px = loaded
+            h_dtm, w_dtm = dtm_arr.shape
+            sampled = np.full((nrow, ncol), np.nan, dtype=np.float32)
+            for r in range(nrow):
+                la = float(lats[r])
+                for c in range(ncol):
+                    lo = float(lons[c])
+                    easting, northing = wgs84_to_osgb36(la, lo)
+                    col_f = (easting - e0_px) / dx_t
+                    row_f = (northing - n0_px) / dy_t
+                    if 0.0 <= col_f <= w_dtm - 1.001 and 0.0 <= row_f <= h_dtm - 1.001:
+                        c0, r0 = int(math.floor(col_f)), int(math.floor(row_f))
+                        fc, fr = col_f - c0, row_f - r0
+                        v00 = float(dtm_arr[r0, c0])
+                        v01 = float(dtm_arr[r0, c0 + 1])
+                        v10 = float(dtm_arr[r0 + 1, c0])
+                        v11 = float(dtm_arr[r0 + 1, c0 + 1])
+                        vals = [v for v in (v00, v01, v10, v11) if not math.isnan(v) and v > -100.0]
+                        if len(vals) == 4:
+                            sampled[r, c] = (
+                                v00 * (1.0 - fc) * (1.0 - fr)
+                                + v01 * fc * (1.0 - fr)
+                                + v10 * (1.0 - fc) * fr
+                                + v11 * fc * fr
+                            )
+                        elif vals:
+                            sampled[r, c] = sum(vals) / len(vals)
+            valid = np.isfinite(sampled) & (sampled > -100.0)
+            if valid.mean() > 0.85:
+                if not valid.all():
+                    sampled[~valid] = float(np.median(sampled[valid]))
+                raw_grid = sampled
+                source = f"defra_lidar_1m:{dtm_tif.name}"
+
+    if raw_grid is not None:
+        z_lake_aod = float(np.percentile(raw_grid[water_only], 25)) if water_only.any() else float(np.percentile(raw_grid, 5))
+        # True 1:1 elevation relative to flat lake surface (0.0m)
+        z_world = (raw_grid - z_lake_aod).astype(np.float32)
+
+        # Lightly smooth to remove LiDAR micro-spikes while preserving real topography
+        heights = _gaussian_smooth_2d(z_world, sigma=1.1)
+
+        # Keep exterior backdrop gently smoothed so the park sits cleanly in its landscape
+        in_park = rasterize_polygons_mask(park_mask_polys, xmin, xmax, ymin, ymax, nrow, ncol)
+        if (~in_park).any():
+            ext_smooth = _gaussian_smooth_2d(heights, sigma=3.5)
+            heights[~in_park] = ext_smooth[~in_park]
+
+        # Ensure land outside the lake stays above flat water surface
+        land_mask = ~water_only
+        heights[land_mask] = np.maximum(heights[land_mask], LAKE_WATER_Z + 0.18)
+        if in_island.any():
+            heights[in_island] = np.maximum(heights[in_island], LAKE_WATER_Z + 0.65)
+
+        # Carve clean lakebed beneath the flat water surface
+        if water_only.any():
+            if _HAS_SCIPY and _scipy_ndimage is not None:
+                shore_dist = _scipy_ndimage.distance_transform_edt(water_only)
+                depth_factor = np.clip(shore_dist / 3.0, 0.30, 1.0)
+            else:
+                depth_factor = np.ones_like(heights)
+            heights[water_only] = LAKE_WATER_Z - 0.85 * depth_factor[water_only]
+    else:
+        xs_w = np.linspace(xmin, xmax, ncol)
+        ys_w = np.linspace(ymax, ymin, nrow)
+        heights = np.zeros((nrow, ncol), dtype=np.float32)
+        for r in range(nrow):
+            wy = float(ys_w[r])
+            for c in range(ncol):
+                wx = float(xs_w[c])
+                if water_only[r, c]:
+                    heights[r, c] = LAKE_WATER_Z - 0.85
+                elif in_island[r, c]:
+                    heights[r, c] = LAKE_WATER_Z + 0.70
+                else:
+                    east_rise = max(0.0, (wx + 60.0) * 0.065)
+                    north_rise = max(0.0, (wy + 200.0) * 0.012)
+                    undul = 0.75 * math.sin(wx * 0.015) * math.cos(wy * 0.012)
+                    heights[r, c] = max(LAKE_WATER_Z + 0.20, 0.30 + east_rise + north_rise + undul)
+        heights = _gaussian_smooth_2d(heights, sigma=1.2)
+        if water_only.any():
+            heights[water_only] = LAKE_WATER_Z - 0.85
+
+    return TerrainField(heights, xmin, xmax, ymin, ymax, LAKE_WATER_Z, source)
 
 
 # ---------------------------------------------------------------------------
-# MJCF Building Helpers
+# Procedural High-Res "Satellite-Style" Ground Texture (`park_ground_tex.png`)
 # ---------------------------------------------------------------------------
+
+def _make_organic_noise(h: int, w: int, seed: int = 17) -> np.ndarray:
+    """Fast multi-octave smooth organic texture in [-1, +1] for realistic turf/woodland grain."""
+    rng = np.random.default_rng(seed)
+    acc = np.zeros((h, w), dtype=np.float32)
+    for grid_sz, weight in ((64, 0.45), (192, 0.35), (512, 0.20)):
+        coarse = rng.uniform(-1.0, 1.0, size=(grid_sz, grid_sz)).astype(np.float32)
+        im_n = Image.fromarray(((coarse + 1.0) * 127.5).astype(np.uint8), mode="L").resize(
+            (w, h), Image.Resampling.BILINEAR
+        )
+        acc += ((np.asarray(im_n, dtype=np.float32) / 127.5) - 1.0) * weight
+    return acc
+
+
+def render_procedural_ground_texture(
+    out_path: Path,
+    xmin: float,
+    xmax: float,
+    ymin: float,
+    ymax: float,
+    park_meadow_polys: Sequence[Sequence[Point2D]],
+    park_woodland_regions: Sequence[Tuple[List[Point2D], List[List[Point2D]]]],
+    lake_outers: Sequence[Sequence[Point2D]],
+    lake_islands: Sequence[Sequence[Point2D]],
+    streams: Sequence[Segment2D],
+    plaza_polys: Sequence[Tuple[str, List[Point2D]]],
+    playgrounds: Sequence[Tuple[str, List[Point2D]]],
+    footpath_segments: Sequence[Tuple[str, Segment2D, str, float]],
+    bridges: Sequence[Tuple[str, Segment2D]],
+    tex_size: int = DEFAULT_TEX_SIZE,
+) -> np.ndarray:
+    """
+    Programmatically draw a crisp 2048x2048 stylized satellite-map ground texture
+    directly from parsed OSM polygons (NO raw satellite photo).
+    Returns a downsampled park-interior boolean mask (for strict park-only clipping).
+    """
+    W = H = int(tex_size)
+    sx = (W - 1) / max(1e-6, xmax - xmin)
+    sy = (H - 1) / max(1e-6, ymax - ymin)
+    px_per_m = 0.5 * (sx + sy)
+
+    def to_px(pt: Point2D) -> Tuple[float, float]:
+        return ((pt[0] - xmin) * sx, (ymax - pt[1]) * sy)
+
+    # 1. Build clean boolean layer masks via PIL
+    im_park = Image.new("L", (W, H), 0)
+    d_park = ImageDraw.Draw(im_park)
+
+    im_wood = Image.new("L", (W, H), 0)
+    d_wood = ImageDraw.Draw(im_wood)
+
+    im_water = Image.new("L", (W, H), 0)
+    d_water = ImageDraw.Draw(im_water)
+
+    im_island = Image.new("L", (W, H), 0)
+    d_island = ImageDraw.Draw(im_island)
+
+    # Paint woodland outer polygons into BOTH park mask & woodland mask
+    for outer, inners in park_woodland_regions:
+        pts = [to_px(p) for p in outer]
+        if len(pts) >= 3:
+            d_park.polygon(pts, fill=255)
+            d_wood.polygon(pts, fill=255)
+        # Inner holes inside woodland (e.g. lakeside grassy clearings) stay IN the park as open grass!
+        for hole in inners:
+            hpts = [to_px(p) for p in hole]
+            if len(hpts) >= 3:
+                d_wood.polygon(hpts, fill=0)
+
+    # Paint open grass/meadow polygons (`leisure=park`, `landuse=grass/meadow`)
+    for poly in park_meadow_polys:
+        pts = [to_px(p) for p in poly]
+        if len(pts) >= 3:
+            d_park.polygon(pts, fill=255)
+            # Where explicit meadow overlaps woodland edge, meadow wins cleanly
+            d_wood.polygon(pts, fill=0)
+
+    # Paint lake & island
+    for poly in lake_outers:
+        pts = [to_px(p) for p in poly]
+        if len(pts) >= 3:
+            d_park.polygon(pts, fill=255)
+            d_water.polygon(pts, fill=255)
+    for poly in lake_islands:
+        pts = [to_px(p) for p in poly]
+        if len(pts) >= 3:
+            d_island.polygon(pts, fill=255)
+            d_water.polygon(pts, fill=0)
+            d_wood.polygon(pts, fill=255)
+
+    # Paint plazas into park mask so Cafe entrance apron is seamlessly inside the park
+    for _, poly in plaza_polys:
+        pts = [to_px(p) for p in poly]
+        if len(pts) >= 3:
+            d_park.polygon(pts, fill=255)
+
+    # Clean morphological closing (~10m) on the park mask closes narrow footpath/dam slivers
+    # between lake, south dam, and meadow without expanding the outer boundary!
+    park_mask = np.asarray(im_park, dtype=bool)
+    if _HAS_SCIPY and _scipy_ndimage is not None:
+        close_rad = max(3, int(round(8.0 * px_per_m)))
+        # Perform morphological closing on a 4x downsampled grid for speed (< 30ms!)
+        small_im = im_park.resize((W // 4, H // 4), Image.Resampling.NEAREST)
+        small_m = np.asarray(small_im, dtype=bool)
+        cr = max(2, close_rad // 4)
+        yy, xx = np.ogrid[-cr : cr + 1, -cr : cr + 1]
+        disk = (xx * xx + yy * yy) <= cr * cr
+        closed_small = _scipy_ndimage.binary_closing(small_m, structure=disk)
+        closed_im = Image.fromarray((closed_small.astype(np.uint8) * 255), mode="L").resize(
+            (W, H), Image.Resampling.BILINEAR
+        )
+        park_mask = np.asarray(closed_im, dtype=np.uint8) >= 128
+
+    wood_mask = np.asarray(im_wood, dtype=bool) & park_mask
+    water_mask = np.asarray(im_water, dtype=bool) & park_mask
+    island_mask = np.asarray(im_island, dtype=bool) & park_mask
+
+    # 2. Compose base RGB canvas with rich organic noise grain (zero plastic flat colours)
+    noise = _make_organic_noise(H, W, seed=42)
+    noise2 = _make_organic_noise(H, W, seed=99)
+
+    canvas = np.zeros((H, W, 3), dtype=np.float32)
+
+    # Muted neutral stone-sage backdrop outside park perimeter (cleanly highlights park silhouette)
+    canvas[:, :, 0] = 178.0 + noise * 7.0
+    canvas[:, :, 1] = 182.0 + noise * 7.0
+    canvas[:, :, 2] = 173.0 + noise * 6.0
+
+    # Subtle darkened perimeter border halo right outside the park edge
+    if _HAS_SCIPY and _scipy_ndimage is not None:
+        small_p = np.asarray(
+            Image.fromarray((park_mask.astype(np.uint8) * 255), mode="L").resize((W // 4, H // 4), Image.Resampling.NEAREST),
+            dtype=bool,
+        )
+        dist_out_small = _scipy_ndimage.distance_transform_edt(~small_p).astype(np.float32)
+        dist_out = np.asarray(
+            Image.fromarray(np.clip(dist_out_small * 4.0, 0, 255).astype(np.uint8), mode="L").resize((W, H), Image.Resampling.BILINEAR),
+            dtype=np.float32,
+        )
+        border_band = (~park_mask) & (dist_out < 14.0)
+        fade = np.clip(1.0 - dist_out / 14.0, 0.0, 1.0)
+        for ch in range(3):
+            canvas[:, :, ch] -= border_band * fade * 26.0
+
+    # Open Park Grass / Meadows (rich natural British park green with subtle dappled turf)
+    grass_mask = park_mask & (~wood_mask) & (~water_mask)
+    canvas[grass_mask, 0] = 86.0 + noise[grass_mask] * 14.0 + noise2[grass_mask] * 6.0
+    canvas[grass_mask, 1] = 142.0 + noise[grass_mask] * 18.0 + noise2[grass_mask] * 5.0
+    canvas[grass_mask, 2] = 66.0 + noise[grass_mask] * 10.0
+
+    # Woodland Floor (darker mossy/earthy green with warm dappled leaf-litter mottling)
+    canvas[wood_mask, 0] = 52.0 + noise[wood_mask] * 11.0 + noise2[wood_mask] * 7.0
+    canvas[wood_mask, 1] = 88.0 + noise[wood_mask] * 14.0 + noise2[wood_mask] * 5.0
+    canvas[wood_mask, 2] = 44.0 + noise[wood_mask] * 8.0
+
+    # Highams Park Lake (deep natural blue with darker center bathymetry + warm shoreline rim)
+    if water_mask.any():
+        if _HAS_SCIPY and _scipy_ndimage is not None:
+            small_w = np.asarray(
+                Image.fromarray((water_mask.astype(np.uint8) * 255), mode="L").resize((W // 4, H // 4), Image.Resampling.NEAREST),
+                dtype=bool,
+            )
+            dist_in_s = _scipy_ndimage.distance_transform_edt(small_w).astype(np.float32)
+            dist_shore_s = _scipy_ndimage.distance_transform_edt(~small_w).astype(np.float32)
+            dist_in = np.asarray(
+                Image.fromarray(np.clip(dist_in_s * 6.0, 0, 255).astype(np.uint8), mode="L").resize((W, H), Image.Resampling.BILINEAR),
+                dtype=np.float32,
+            ) / 255.0
+            dist_shore = np.asarray(
+                Image.fromarray(np.clip(dist_shore_s * 4.0, 0, 255).astype(np.uint8), mode="L").resize((W, H), Image.Resampling.BILINEAR),
+                dtype=np.float32,
+            )
+            # Subtle natural bank edge around the lake
+            bank_mask = (~water_mask) & park_mask & (dist_shore < 6.0)
+            bank_w = np.clip(1.0 - dist_shore / 6.0, 0.0, 1.0) * 0.55
+            canvas[bank_mask, 0] = canvas[bank_mask, 0] * (1.0 - bank_w[bank_mask]) + 114.0 * bank_w[bank_mask]
+            canvas[bank_mask, 1] = canvas[bank_mask, 1] * (1.0 - bank_w[bank_mask]) + 106.0 * bank_w[bank_mask]
+            canvas[bank_mask, 2] = canvas[bank_mask, 2] * (1.0 - bank_w[bank_mask]) + 82.0 * bank_w[bank_mask]
+        else:
+            dist_in = np.full((H, W), 0.5, dtype=np.float32)
+
+        canvas[water_mask, 0] = 28.0 - dist_in[water_mask] * 10.0 + noise[water_mask] * 3.0
+        canvas[water_mask, 1] = 82.0 - dist_in[water_mask] * 18.0 + noise[water_mask] * 4.0
+        canvas[water_mask, 2] = 128.0 - dist_in[water_mask] * 20.0 + noise[water_mask] * 4.0
+
+    # Wooded island on top of water
+    canvas[island_mask, 0] = 56.0 + noise[island_mask] * 10.0
+    canvas[island_mask, 1] = 94.0 + noise[island_mask] * 12.0
+    canvas[island_mask, 2] = 46.0 + noise[island_mask] * 7.0
+
+    img = Image.fromarray(np.clip(canvas, 0, 255).astype(np.uint8), mode="RGB")
+    draw = ImageDraw.Draw(img)
+
+    # 3. Draw River Ching streams strictly inside the park
+    stream_w = max(3, int(round(1.8 * px_per_m)))
+    for a, b in streams:
+        draw.line([to_px(a), to_px(b)], fill=(30, 82, 126), width=stream_w)
+
+    # 4. Draw Playgrounds & Cafe Plaza
+    for _, poly in playgrounds:
+        pts = [to_px(p) for p in poly]
+        if len(pts) >= 3:
+            draw.polygon(pts, fill=(172, 146, 108), outline=(126, 104, 74))
+    for _, poly in plaza_polys:
+        pts = [to_px(p) for p in poly]
+        if len(pts) >= 3:
+            draw.polygon(pts, fill=(186, 182, 174), outline=(146, 142, 134))
+
+    # 5. Draw crisp in-park footpaths (two-pass: darker edge outline + clean light grey/gravel core)
+    # Pass 1: subtle footpath edging
+    for _, (a, b), mat, width_m in footpath_segments:
+        w_px = max(4, int(round((width_m + 1.0) * px_per_m)))
+        edge_col = (138, 134, 124) if mat == "mat_asphalt" else (126, 114, 94)
+        pa, pb = to_px(a), to_px(b)
+        draw.line([pa, pb], fill=edge_col, width=w_px)
+        r = w_px * 0.5
+        draw.ellipse([pa[0] - r, pa[1] - r, pa[0] + r, pa[1] + r], fill=edge_col)
+        draw.ellipse([pb[0] - r, pb[1] - r, pb[0] + r, pb[1] + r], fill=edge_col)
+
+    # Pass 2: clean light grey / gravel inner trail surface
+    for _, (a, b), mat, width_m in footpath_segments:
+        w_px = max(3, int(round(width_m * px_per_m)))
+        if mat == "mat_dirt":
+            fill_col = (176, 158, 130)
+        elif mat == "mat_gravel":
+            fill_col = (206, 198, 180)
+        else:
+            fill_col = (202, 204, 200)
+        pa, pb = to_px(a), to_px(b)
+        draw.line([pa, pb], fill=fill_col, width=w_px)
+        r = w_px * 0.5
+        draw.ellipse([pa[0] - r, pa[1] - r, pa[0] + r, pa[1] + r], fill=fill_col)
+        draw.ellipse([pb[0] - r, pb[1] - r, pb[0] + r, pb[1] + r], fill=fill_col)
+
+    # Pass 3: subtle timber bridge marker on texture beneath 3D footbridges
+    for _, (a, b) in bridges:
+        w_px = max(4, int(round(2.4 * px_per_m)))
+        draw.line([to_px(a), to_px(b)], fill=(154, 118, 78), width=w_px)
+
+    # Very subtle 0.6px anti-alias softening so diagonal footpaths look razor-clean without jaggies
+    img = img.filter(ImageFilter.GaussianBlur(radius=0.55))
+    img.save(out_path, format="PNG", optimize=True)
+    return park_mask
+
+
+# ---------------------------------------------------------------------------
+# Park-Only Mask Query & Perimeter Fence Generator
+# ---------------------------------------------------------------------------
+
+class ParkMaskLookup:
+    """Fast O(1) lookup on the rasterized full-park mask for strict park-only clipping."""
+
+    def __init__(self, mask: np.ndarray, xmin: float, xmax: float, ymin: float, ymax: float) -> None:
+        self.mask = mask
+        self.H, self.W = mask.shape
+        self.xmin, self.xmax = xmin, xmax
+        self.ymin, self.ymax = ymin, ymax
+
+    def contains(self, x: float, y: float) -> bool:
+        if x < self.xmin or x > self.xmax or y < self.ymin or y > self.ymax:
+            return False
+        c = int(round((x - self.xmin) / (self.xmax - self.xmin) * (self.W - 1)))
+        r = int(round((self.ymax - y) / (self.ymax - self.ymin) * (self.H - 1)))
+        c = max(0, min(self.W - 1, c))
+        r = max(0, min(self.H - 1, r))
+        return bool(self.mask[r, c])
+
 
 def add_geom(parent: ET.Element, **attrs) -> ET.Element:
-    str_attrs = {k: str(v) for k, v in attrs.items() if v is not None}
-    return ET.SubElement(parent, "geom", str_attrs)
+    return ET.SubElement(parent, "geom", {k: str(v) for k, v in attrs.items() if v is not None})
 
 
-def add_bench(parent: ET.Element, name: str, x: float, y: float, yaw: float) -> None:
-    """Create a realistic wooden park bench with cast-iron supports and backrest."""
-    body = ET.SubElement(parent, "body", {"name": name, "pos": f"{x:.3f} {y:.3f} 0", "quat": yaw_to_quat(yaw)})
-    # Seat slats (width 1.65m along local X, depth 0.46m along local Y, height 0.45m)
-    add_geom(body, name=f"{name}_seat", type="box", pos="0 0 0.44", size="0.82 0.23 0.032", material="mat_bench_wood")
-    # Angled backrest (along local -Y side, facing +Y)
-    add_geom(
-        body,
-        name=f"{name}_back",
-        type="box",
-        pos="0 -0.22 0.72",
-        size="0.82 0.028 0.16",
-        euler="-0.16 0 0",
-        material="mat_bench_wood",
+def add_fence_segment(
+    parent: ET.Element,
+    name: str,
+    a: Point2D,
+    b: Point2D,
+    terrain: TerrainField,
+    height: float = 1.15,
+    post_spacing: float = 2.8,
+) -> Optional[Dict[str, Any]]:
+    """Build a terrain-conforming 3D wooden post-and-rail fence panel from `a` to `b`."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    length = math.hypot(dx, dy)
+    if length < 0.45:
+        return None
+    mx, my = 0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])
+    za, zb = terrain.get_height(a[0], a[1]), terrain.get_height(b[0], b[1])
+    mz = 0.5 * (za + zb)
+    yaw = math.atan2(dy, dx)
+    pitch = -math.atan2(zb - za, length)
+
+    f_body = ET.SubElement(
+        parent,
+        "body",
+        {"name": name, "pos": f"{mx:.3f} {my:.3f} {mz:.3f}", "euler": f"0 {pitch:.4f} {yaw:.4f}"},
     )
-    # Cast-iron side legs & armrests
-    for side, lx in (("l", -0.68), ("r", 0.68)):
-        add_geom(body, name=f"{name}_leg_{side}_f", type="box", pos=f"{lx:.3f} 0.16 0.21", size="0.03 0.03 0.21", material="mat_bench_iron")
-        add_geom(body, name=f"{name}_leg_{side}_b", type="box", pos=f"{lx:.3f} -0.18 0.36", size="0.03 0.03 0.36", material="mat_bench_iron")
-        add_geom(body, name=f"{name}_arm_{side}", type="box", pos=f"{lx:.3f} -0.01 0.56", size="0.032 0.22 0.02", material="mat_bench_iron")
+    # Dual horizontal timber rails
+    add_geom(f_body, type="box", pos=f"0 0 {height * 0.86:.3f}", size=f"{length * 0.5:.3f} 0.045 0.055", material="mat_fence_wood")
+    add_geom(f_body, type="box", pos=f"0 0 {height * 0.44:.3f}", size=f"{length * 0.5:.3f} 0.045 0.055", material="mat_fence_wood")
+    # Vertical posts grounded -0.35m below terrain so sloped banks never show gaps
+    n_posts = max(2, int(length / post_spacing) + 1)
+    post_hh = (height + 0.35) * 0.5
+    post_cz = height - post_hh
+    for k in range(n_posts):
+        px = -length * 0.5 + (k / (n_posts - 1)) * length
+        add_geom(f_body, type="box", pos=f"{px:.3f} 0 {post_cz:.3f}", size=f"0.06 0.06 {post_hh:.3f}", material="mat_fence_post")
+
+    return {
+        "id": name,
+        "type": "fence",
+        "x": round(mx, 3),
+        "y": round(my, 3),
+        "half_x": round(length * 0.5, 3),
+        "half_y": 0.18,
+        "yaw": round(yaw, 4),
+    }
+
+
+def add_bench(parent: ET.Element, name: str, x: float, y: float, z_base: float, yaw: float) -> None:
+    body = ET.SubElement(parent, "body", {"name": name, "pos": f"{x:.3f} {y:.3f} {z_base:.3f}", "quat": yaw_to_quat(yaw)})
+    add_geom(body, name=f"{name}_seat", type="box", pos="0 0 0.44", size="0.85 0.24 0.035", material="mat_bench_wood")
+    add_geom(body, name=f"{name}_back", type="box", pos="0 -0.22 0.72", size="0.85 0.030 0.16", euler="-0.16 0 0", material="mat_bench_wood")
+    for side, lx in (("l", -0.70), ("r", 0.70)):
+        add_geom(body, name=f"{name}_leg_{side}_f", type="box", pos=f"{lx:.3f} 0.16 0.08", size="0.035 0.035 0.34", material="mat_bench_iron")
+        add_geom(body, name=f"{name}_leg_{side}_b", type="box", pos=f"{lx:.3f} -0.18 0.24", size="0.035 0.035 0.48", material="mat_bench_iron")
+        add_geom(body, name=f"{name}_arm_{side}", type="box", pos=f"{lx:.3f} -0.01 0.56", size="0.035 0.22 0.02", material="mat_bench_iron")
 
 
 def add_tree(
@@ -698,37 +1112,36 @@ def add_tree(
     foliage_mat: str,
     rng: random.Random,
 ) -> None:
-    """Create a natural deciduous park tree (collidable trunk + multi-sphere leafy canopy)."""
+    """Full-scale deciduous woodland tree with deep root embed and organic multi-lobe canopy."""
     body = ET.SubElement(parent, "body", {"name": name, "pos": f"{x:.3f} {y:.3f} {z_base:.3f}"})
-    trunk_h = height * 0.46
-    # Collidable trunk
+    trunk_h = height * rng.uniform(0.40, 0.48)
+    root_embed = 0.60
+    total_trunk = trunk_h + root_embed
     add_geom(
         body,
         name=f"{name}_trunk",
         type="cylinder",
-        pos=f"0 0 {trunk_h * 0.5:.3f}",
-        size=f"{trunk_r:.3f} {trunk_h * 0.5:.3f}",
+        pos=f"0 0 {trunk_h - total_trunk * 0.5:.3f}",
+        size=f"{trunk_r:.3f} {total_trunk * 0.5:.3f}",
         material="mat_wood_trunk",
     )
-    # Visual multi-lobe foliage crown (non-colliding for clean robot simulation)
-    crown_z = trunk_h + canopy_r * 0.55
+    crown_z = trunk_h + canopy_r * 0.48
     add_geom(
         body,
         name=f"{name}_crown_main",
         type="ellipsoid",
         pos=f"0 0 {crown_z:.3f}",
-        size=f"{canopy_r:.3f} {canopy_r * rng.uniform(0.9, 1.1):.3f} {canopy_r * rng.uniform(0.85, 1.08):.3f}",
+        size=f"{canopy_r:.3f} {canopy_r * rng.uniform(0.88, 1.12):.3f} {canopy_r * rng.uniform(0.82, 1.08):.3f}",
         material=foliage_mat,
         contype="0",
         conaffinity="0",
     )
     for k in range(3):
-        ang = k * (2.0 * math.pi / 3.0) + rng.uniform(-0.4, 0.4)
-        off = canopy_r * rng.uniform(0.35, 0.55)
-        ox = off * math.cos(ang)
-        oy = off * math.sin(ang)
+        ang = k * (2.0 * math.pi / 3.0) + rng.uniform(-0.45, 0.45)
+        off = canopy_r * rng.uniform(0.36, 0.58)
+        ox, oy = off * math.cos(ang), off * math.sin(ang)
         oz = crown_z + canopy_r * rng.uniform(-0.22, 0.28)
-        sub_r = canopy_r * rng.uniform(0.55, 0.72)
+        sub_r = canopy_r * rng.uniform(0.52, 0.72)
         add_geom(
             body,
             name=f"{name}_crown_{k}",
@@ -742,302 +1155,497 @@ def add_tree(
 
 
 def add_waste_bin(
-    parent: ET.Element,
-    name: str,
-    category: str,
-    x: float,
-    y: float,
-    yaw: float,
+    parent: ET.Element, name: str, category: str, x: float, y: float, z_base: float, yaw: float
 ) -> None:
-    """
-    Create a colour-coded park waste sorting bin.
-    Categories:
-      - 'recycling'    : Blue body + light-blue hood + circular/wide recycling slot
-      - 'nonrecycling' : Dark charcoal/black body + slate hood + general waste chute
-      - 'hazardous'    : Safety red body + high-vis yellow hazard band/lid + battery slot
-    Front of the bin faces local +Y.
-    """
-    body = ET.SubElement(
-        parent,
-        "body",
-        {"name": name, "pos": f"{x:.3f} {y:.3f} 0.018", "quat": yaw_to_quat(yaw)},
-    )
-
+    body = ET.SubElement(parent, "body", {"name": name, "pos": f"{x:.3f} {y:.3f} {z_base:.3f}", "quat": yaw_to_quat(yaw)})
     if category == "recycling":
-        mat_body = "mat_bin_recycling"
-        mat_lid = "mat_bin_recycling_lid"
-        mat_accent = "mat_bin_recycling_lid"
+        mat_body, mat_lid, mat_accent = "mat_bin_recycling", "mat_bin_recycling_lid", "mat_bin_recycling_lid"
         slot_rgba = "0.05 0.14 0.25 1"
     elif category == "nonrecycling":
-        mat_body = "mat_bin_nonrecycling"
-        mat_lid = "mat_bin_nonrecycling_lid"
-        mat_accent = "mat_bin_nonrecycling_lid"
+        mat_body, mat_lid, mat_accent = "mat_bin_nonrecycling", "mat_bin_nonrecycling_lid", "mat_bin_nonrecycling_lid"
         slot_rgba = "0.05 0.05 0.06 1"
-    else:  # hazardous (batteries / e-waste)
-        mat_body = "mat_bin_hazardous"
-        mat_lid = "mat_bin_hazardous_accent"
-        mat_accent = "mat_bin_hazardous_accent"
+    else:
+        mat_body, mat_lid, mat_accent = "mat_bin_hazardous", "mat_bin_hazardous_accent", "mat_bin_hazardous_accent"
         slot_rgba = "0.08 0.04 0.04 1"
 
-    # Heavy base plinth
-    add_geom(body, name=f"{name}_base", type="box", pos="0 0 0.04", size="0.27 0.25 0.04", material="mat_bench_iron")
-    # Main bin body (0.50m W x 0.46m D x 0.74m H)
+    add_geom(body, name=f"{name}_base", type="box", pos="0 0 -0.06", size="0.27 0.25 0.14", material="mat_bench_iron")
     add_geom(body, name=f"{name}_body", type="box", pos="0 0 0.45", size="0.25 0.23 0.37", material=mat_body)
-    # Colour-coded front identification band / hazard stripe
     add_geom(body, name=f"{name}_stripe", type="box", pos="0 0.233 0.56", size="0.22 0.008 0.09", material=mat_accent, contype="0", conaffinity="0")
     if category == "hazardous":
-        # Extra top yellow warning collar around all sides for instant visibility
         add_geom(body, name=f"{name}_collar", type="box", pos="0 0 0.80", size="0.262 0.242 0.045", material="mat_bin_hazardous_accent", contype="0", conaffinity="0")
-        # Battery icon bar on front
         add_geom(body, name=f"{name}_batt_body", type="box", pos="0 0.243 0.555", size="0.055 0.005 0.07", material="mat_bin_nonrecycling", contype="0", conaffinity="0")
         add_geom(body, name=f"{name}_batt_cap", type="box", pos="0 0.243 0.635", size="0.025 0.005 0.012", material="mat_bin_nonrecycling", contype="0", conaffinity="0")
     elif category == "recycling":
-        # White/bright recycling emblem accent on front
         add_geom(body, name=f"{name}_emblem", type="cylinder", pos="0 0.242 0.56", size="0.065 0.005", euler="1.5708 0 0", rgba="0.92 0.96 1.0 1", contype="0", conaffinity="0")
     else:
-        # Subtle silver/grey general-waste emblem bar on front
         add_geom(body, name=f"{name}_emblem", type="box", pos="0 0.242 0.56", size="0.11 0.005 0.035", rgba="0.72 0.74 0.76 1", contype="0", conaffinity="0")
 
-    # Hooded top / canopy
     add_geom(body, name=f"{name}_hood_back", type="box", pos="0 -0.03 0.94", size="0.26 0.22 0.12", material=mat_lid)
     add_geom(body, name=f"{name}_roof", type="box", pos="0 0.02 1.06", size="0.275 0.27 0.025", euler="0.08 0 0", material=mat_lid)
-    # Dark recessed drop-in chute opening on front (+Y)
     add_geom(body, name=f"{name}_slot", type="box", pos="0 0.195 0.91", size="0.17 0.04 0.07", rgba=slot_rgba, contype="0", conaffinity="0")
-    # Interaction / drop target site in front of chute (useful for Spot manipulation/navigation)
-    ET.SubElement(
-        body,
-        "site",
-        {
-            "name": f"{name}_drop_site",
-            "pos": "0 0.30 0.91",
-            "size": "0.04",
-            "rgba": "1 1 1 0.0",
-        },
-    )
+    ET.SubElement(body, "site", {"name": f"{name}_drop_site", "pos": "0 0.30 0.91", "size": "0.04", "rgba": "1 1 1 0.0"})
 
 
-def add_bike_rack(parent: ET.Element, name: str, x: float, y: float, yaw: float, stands: int = 3) -> None:
-    """Create metallic Sheffield-style U bicycle parking stands."""
-    body = ET.SubElement(parent, "body", {"name": name, "pos": f"{x:.3f} {y:.3f} 0", "quat": yaw_to_quat(yaw)})
-    spacing = 0.65
+def add_bike_rack(parent: ET.Element, name: str, x: float, y: float, z_base: float, yaw: float, stands: int = 4) -> None:
+    body = ET.SubElement(parent, "body", {"name": name, "pos": f"{x:.3f} {y:.3f} {z_base:.3f}", "quat": yaw_to_quat(yaw)})
+    spacing = 0.75
     start_x = -0.5 * (stands - 1) * spacing
     for i in range(stands):
         sx = start_x + i * spacing
-        add_geom(body, name=f"{name}_{i}_p1", type="cylinder", pos=f"{sx:.3f} -0.32 0.38", size="0.025 0.38", material="mat_metal")
-        add_geom(body, name=f"{name}_{i}_p2", type="cylinder", pos=f"{sx:.3f} 0.32 0.38", size="0.025 0.38", material="mat_metal")
-        add_geom(body, name=f"{name}_{i}_top", type="capsule", fromto=f"{sx:.3f} -0.32 0.76 {sx:.3f} 0.32 0.76", size="0.026", material="mat_metal")
+        add_geom(body, name=f"{name}_{i}_p1", type="cylinder", pos=f"{sx:.3f} -0.34 0.26", size="0.028 0.50", material="mat_metal")
+        add_geom(body, name=f"{name}_{i}_p2", type="cylinder", pos=f"{sx:.3f} 0.34 0.26", size="0.028 0.50", material="mat_metal")
+        add_geom(body, name=f"{name}_{i}_top", type="capsule", fromto=f"{sx:.3f} -0.34 0.76 {sx:.3f} 0.34 0.76", size="0.030", material="mat_metal")
 
 
 def add_cafe_building(
-    parent: ET.Element,
-    name: str,
-    poly: Sequence[Point2D],
-    face_target: Optional[Point2D] = None,
+    parent: ET.Element, name: str, poly: Sequence[Point2D], terrain: TerrainField, face_target: Optional[Point2D] = None
 ) -> None:
-    """Build Humphry's Cafe (The Highams Park Keepers Lodge) oriented to its OSM footprint."""
     cx, cy, w, d, yaw = polygon_obb(poly)
-    w = max(w, 4.0)
-    d = max(d, 4.4)
-    # Choose which of the 4 cardinal OBB directions faces the pedestrian plaza (front = +Y)
+    w = max(w, 6.0)
+    d = max(d, 6.0)
     if face_target is not None:
         tx, ty = face_target[0] - cx, face_target[1] - cy
-        best_dot = -1e9
-        best_rot = 0
+        best_dot, best_rot = -1e9, 0
         for rot in range(4):
             cand_yaw = yaw + rot * (math.pi * 0.5)
-            # Local +Y in world is (-sin(cand_yaw), cos(cand_yaw))
-            fy_x, fy_y = -math.sin(cand_yaw), math.cos(cand_yaw)
-            dot = tx * fy_x + ty * fy_y
+            dot = tx * (-math.sin(cand_yaw)) + ty * math.cos(cand_yaw)
             if dot > best_dot:
-                best_dot = dot
-                best_rot = rot
+                best_dot, best_rot = dot, rot
         yaw += best_rot * (math.pi * 0.5)
         if best_rot % 2 == 1:
             w, d = d, w
 
-    wall_h = 3.1
-    body = ET.SubElement(parent, "body", {"name": name, "pos": f"{cx:.3f} {cy:.3f} 0", "quat": yaw_to_quat(yaw)})
-
-    # Main masonry/cream wall volume
+    z_base = terrain.get_height(cx, cy)
+    wall_h = 3.8
+    body = ET.SubElement(parent, "body", {"name": name, "pos": f"{cx:.3f} {cy:.3f} {z_base:.3f}", "quat": yaw_to_quat(yaw)})
+    add_geom(body, name=f"{name}_plinth", type="box", pos="0 0 -0.55", size=f"{w * 0.52:.3f} {d * 0.52:.3f} 0.90", material="mat_bench_iron")
     add_geom(body, name=f"{name}_walls", type="box", pos=f"0 0 {wall_h * 0.5:.3f}", size=f"{w * 0.5:.3f} {d * 0.5:.3f} {wall_h * 0.5:.3f}", material="mat_cafe_wall")
-    # Dark stone plinth trim
-    add_geom(body, name=f"{name}_plinth", type="box", pos="0 0 0.18", size=f"{w * 0.51:.3f} {d * 0.51:.3f} 0.18", material="mat_bench_iron")
-    # Overhanging slate pavilion roof
-    add_geom(body, name=f"{name}_roof_eave", type="box", pos=f"0 0 {wall_h + 0.12:.3f}", size=f"{w * 0.57:.3f} {d * 0.57:.3f} 0.14", material="mat_cafe_roof")
-    add_geom(body, name=f"{name}_roof_cap", type="box", pos=f"0 0 {wall_h + 0.42:.3f}", size=f"{w * 0.44:.3f} {d * 0.44:.3f} 0.22", material="mat_cafe_roof")
-    # Storefront windows & door facing the pedestrian plaza (+Y)
-    add_geom(body, name=f"{name}_win_f", type="box", pos=f"{-w * 0.16:.3f} {d * 0.502:.3f} 1.65", size=f"{w * 0.24:.3f} 0.02 0.62", material="mat_glass", contype="0", conaffinity="0")
-    add_geom(body, name=f"{name}_door_f", type="box", pos=f"{w * 0.25:.3f} {d * 0.502:.3f} 1.15", size="0.48 0.025 1.12", material="mat_bench_wood", contype="0", conaffinity="0")
-    add_geom(body, name=f"{name}_win_s1", type="box", pos=f"{-w * 0.502:.3f} 0 1.65", size=f"0.02 {d * 0.30:.3f} 0.58", material="mat_glass", contype="0", conaffinity="0")
-    add_geom(body, name=f"{name}_win_s2", type="box", pos=f"{w * 0.502:.3f} 0 1.65", size=f"0.02 {d * 0.30:.3f} 0.58", material="mat_glass", contype="0", conaffinity="0")
-    # Cafe awning overhanging the plaza serving front (+Y)
-    add_geom(body, name=f"{name}_awning", type="box", pos=f"0 {d * 0.5 + 0.48:.3f} 2.48", size=f"{w * 0.45:.3f} 0.55 0.04", euler="0.22 0 0", material="mat_cafe_awning", contype="0", conaffinity="0")
+    add_geom(body, name=f"{name}_roof_eave", type="box", pos=f"0 0 {wall_h + 0.16:.3f}", size=f"{w * 0.56:.3f} {d * 0.56:.3f} 0.18", material="mat_cafe_roof")
+    add_geom(body, name=f"{name}_roof_cap", type="box", pos=f"0 0 {wall_h + 0.56:.3f}", size=f"{w * 0.44:.3f} {d * 0.44:.3f} 0.28", material="mat_cafe_roof")
+    add_geom(body, name=f"{name}_win_f", type="box", pos=f"{-w * 0.16:.3f} {d * 0.502:.3f} 1.95", size=f"{w * 0.24:.3f} 0.03 0.78", material="mat_glass", contype="0", conaffinity="0")
+    add_geom(body, name=f"{name}_door_f", type="box", pos=f"{w * 0.24:.3f} {d * 0.502:.3f} 1.25", size="0.65 0.03 1.25", material="mat_bench_wood", contype="0", conaffinity="0")
+    add_geom(body, name=f"{name}_win_s1", type="box", pos=f"{-w * 0.502:.3f} 0 1.95", size=f"0.03 {d * 0.30:.3f} 0.72", material="mat_glass", contype="0", conaffinity="0")
+    add_geom(body, name=f"{name}_win_s2", type="box", pos=f"{w * 0.502:.3f} 0 1.95", size=f"0.03 {d * 0.30:.3f} 0.72", material="mat_glass", contype="0", conaffinity="0")
+    add_geom(body, name=f"{name}_awning", type="box", pos=f"0 {d * 0.5 + 0.75:.3f} 2.95", size=f"{w * 0.46:.3f} 0.85 0.05", euler="0.22 0 0", material="mat_cafe_awning", contype="0", conaffinity="0")
 
 
-def add_cafe_table(parent: ET.Element, name: str, x: float, y: float) -> None:
-    """Create a small round outdoor cafe patio table with two stools."""
-    body = ET.SubElement(parent, "body", {"name": name, "pos": f"{x:.3f} {y:.3f} 0.02"})
-    add_geom(body, type="cylinder", pos="0 0 0.37", size="0.045 0.37", material="mat_bench_iron")
-    add_geom(body, type="cylinder", pos="0 0 0.02", size="0.24 0.02", material="mat_bench_iron")
-    add_geom(body, type="cylinder", pos="0 0 0.75", size="0.46 0.028", material="mat_bench_wood")
-    for sx in (-0.68, 0.68):
-        add_geom(body, type="cylinder", pos=f"{sx:.2f} 0 0.22", size="0.03 0.22", material="mat_bench_iron")
-        add_geom(body, type="cylinder", pos=f"{sx:.2f} 0 0.45", size="0.18 0.022", material="mat_bench_wood")
+def add_cafe_table(parent: ET.Element, name: str, x: float, y: float, z_base: float) -> None:
+    body = ET.SubElement(parent, "body", {"name": name, "pos": f"{x:.3f} {y:.3f} {z_base:.3f}"})
+    add_geom(body, type="cylinder", pos="0 0 0.28", size="0.05 0.48", material="mat_bench_iron")
+    add_geom(body, type="cylinder", pos="0 0 -0.06", size="0.28 0.10", material="mat_bench_iron")
+    add_geom(body, type="cylinder", pos="0 0 0.76", size="0.54 0.032", material="mat_bench_wood")
+    for sx in (-0.78, 0.78):
+        add_geom(body, type="cylinder", pos=f"{sx:.2f} 0 0.14", size="0.035 0.32", material="mat_bench_iron")
+        add_geom(body, type="cylinder", pos=f"{sx:.2f} 0 0.46", size="0.20 0.025", material="mat_bench_wood")
 
 
-def add_shed_building(parent: ET.Element, name: str, poly: Sequence[Point2D]) -> None:
-    """Build a timber boathouse / park shed oriented to its OSM footprint."""
+def add_shed_building(parent: ET.Element, name: str, poly: Sequence[Point2D], terrain: TerrainField) -> None:
     cx, cy, w, d, yaw = polygon_obb(poly)
-    w = max(w, 2.2)
-    d = max(d, 2.2)
-    wall_h = 2.4
-    body = ET.SubElement(parent, "body", {"name": name, "pos": f"{cx:.3f} {cy:.3f} 0", "quat": yaw_to_quat(yaw)})
+    w, d = max(w, 3.5), max(d, 3.5)
+    z_base = terrain.get_height(cx, cy)
+    wall_h = 3.0
+    body = ET.SubElement(parent, "body", {"name": name, "pos": f"{cx:.3f} {cy:.3f} {z_base:.3f}", "quat": yaw_to_quat(yaw)})
+    add_geom(body, name=f"{name}_base", type="box", pos="0 0 -0.50", size=f"{w * 0.51:.3f} {d * 0.51:.3f} 0.65", material="mat_bench_iron")
     add_geom(body, name=f"{name}_walls", type="box", pos=f"0 0 {wall_h * 0.5:.3f}", size=f"{w * 0.5:.3f} {d * 0.5:.3f} {wall_h * 0.5:.3f}", material="mat_shed_wall")
-    add_geom(body, name=f"{name}_roof_1", type="box", pos=f"0 0 {wall_h + 0.10:.3f}", size=f"{w * 0.54:.3f} {d * 0.54:.3f} 0.10", material="mat_shed_roof")
-    add_geom(body, name=f"{name}_roof_2", type="box", pos=f"0 0 {wall_h + 0.28:.3f}", size=f"{w * 0.38:.3f} {d * 0.38:.3f} 0.12", material="mat_shed_roof")
+    add_geom(body, name=f"{name}_roof_1", type="box", pos=f"0 0 {wall_h + 0.14:.3f}", size=f"{w * 0.54:.3f} {d * 0.54:.3f} 0.14", material="mat_shed_roof")
+    add_geom(body, name=f"{name}_roof_2", type="box", pos=f"0 0 {wall_h + 0.38:.3f}", size=f"{w * 0.38:.3f} {d * 0.38:.3f} 0.18", material="mat_shed_roof")
 
 
-def add_pier(parent: ET.Element, name: str, poly: Sequence[Point2D]) -> None:
-    """Build the lakeside wooden pier from its OSM footprint."""
+def add_pier(parent: ET.Element, name: str, poly: Sequence[Point2D], z_water: float) -> None:
     cx, cy, w, d, yaw = polygon_obb(poly)
-    w = max(w, 1.5)
-    d = max(d, 2.2)
-    body = ET.SubElement(parent, "body", {"name": name, "pos": f"{cx:.3f} {cy:.3f} 0", "quat": yaw_to_quat(yaw)})
-    # Deck slightly above water
-    add_geom(body, name=f"{name}_deck", type="box", pos="0 0 0.16", size=f"{w * 0.5:.3f} {d * 0.5:.3f} 0.05", material="mat_pier_wood")
-    # Support pilings & corner bollards
+    w, d = max(w, 2.5), max(d, 3.5)
+    body = ET.SubElement(parent, "body", {"name": name, "pos": f"{cx:.3f} {cy:.3f} {z_water:.3f}", "quat": yaw_to_quat(yaw)})
+    add_geom(body, name=f"{name}_deck", type="box", pos="0 0 0.28", size=f"{w * 0.5:.3f} {d * 0.5:.3f} 0.07", material="mat_pier_wood")
     for ix, sx in enumerate((-w * 0.44, w * 0.44)):
         for iy, sy in enumerate((-d * 0.44, d * 0.44)):
-            add_geom(body, name=f"{name}_post_{ix}_{iy}", type="cylinder", pos=f"{sx:.3f} {sy:.3f} 0.28", size="0.06 0.28", material="mat_wood_trunk")
+            add_geom(body, name=f"{name}_post_{ix}_{iy}", type="cylinder", pos=f"{sx:.3f} {sy:.3f} -0.15", size="0.09 0.72", material="mat_wood_trunk")
 
 
-def add_playground_equipment(parent: ET.Element, name: str, poly: Sequence[Point2D]) -> None:
-    """Populate OSM playground areas: full deck+swing for main playground, balance beam for linear strips."""
+def add_playground_equipment(parent: ET.Element, name: str, poly: Sequence[Point2D], terrain: TerrainField) -> None:
     cx, cy, w, d, yaw = polygon_obb(poly)
     area = abs(signed_area(poly))
-    body = ET.SubElement(parent, "body", {"name": name, "pos": f"{cx:.3f} {cy:.3f} 0", "quat": yaw_to_quat(yaw)})
-
-    if area < 20.0:
-        # Linear playground trim-trail / balance beam fitting cleanly inside narrow OSM strips
-        beam_len = max(1.8, min(max(w, d) * 0.72, 4.2))
+    z_base = terrain.get_height(cx, cy)
+    body = ET.SubElement(parent, "body", {"name": name, "pos": f"{cx:.3f} {cy:.3f} {z_base:.3f}", "quat": yaw_to_quat(yaw)})
+    if area < 90.0:
+        beam_len = max(3.0, min(max(w, d) * 0.72, 10.0))
         if d > w:
             body.attrib["quat"] = yaw_to_quat(yaw + math.pi * 0.5)
-        add_geom(body, name=f"{name}_beam", type="capsule", fromto=f"{-beam_len * 0.5:.3f} 0 0.34 {beam_len * 0.5:.3f} 0 0.34", size="0.09", material="mat_bench_wood")
+        add_geom(body, name=f"{name}_beam", type="capsule", fromto=f"{-beam_len * 0.5:.3f} 0 0.45 {beam_len * 0.5:.3f} 0 0.45", size="0.11", material="mat_bench_wood")
         for sx in (-beam_len * 0.42, 0.0, beam_len * 0.42):
-            add_geom(body, type="cylinder", pos=f"{sx:.3f} 0 0.17", size="0.06 0.17", material="mat_wood_trunk")
+            add_geom(body, type="cylinder", pos=f"{sx:.3f} 0 0.05", size="0.08 0.42", material="mat_wood_trunk")
         return
 
-    # Low timber climbing platform + slide
-    px, py = -w * 0.18, d * 0.12
-    for dx in (-0.65, 0.65):
-        for dy in (-0.65, 0.65):
-            add_geom(body, type="cylinder", pos=f"{px + dx:.3f} {py + dy:.3f} 0.95", size="0.055 0.95", material="mat_bench_wood")
-    add_geom(body, name=f"{name}_deck", type="box", pos=f"{px:.3f} {py:.3f} 1.15", size="0.72 0.72 0.05", material="mat_pier_wood")
-    add_geom(body, name=f"{name}_roof", type="box", pos=f"{px:.3f} {py:.3f} 2.05", size="0.82 0.82 0.08", material="mat_cafe_awning")
-    # Slide chute
-    add_geom(body, name=f"{name}_slide", type="box", pos=f"{px + 1.35:.3f} {py:.3f} 0.60", size="0.88 0.28 0.04", euler="0 0.56 0", material="mat_bin_recycling")
+    px, py = -w * 0.16, d * 0.10
+    for dx in (-1.2, 1.2):
+        for dy in (-1.2, 1.2):
+            add_geom(body, type="cylinder", pos=f"{px + dx:.3f} {py + dy:.3f} 1.0", size="0.09 1.80", material="mat_bench_wood")
+    add_geom(body, name=f"{name}_deck", type="box", pos=f"{px:.3f} {py:.3f} 1.65", size="1.35 1.35 0.08", material="mat_pier_wood")
+    add_geom(body, name=f"{name}_roof", type="box", pos=f"{px:.3f} {py:.3f} 3.10", size="1.50 1.50 0.12", material="mat_cafe_awning")
+    add_geom(body, name=f"{name}_slide", type="box", pos=f"{px + 2.35:.3f} {py:.3f} 0.85", size="1.45 0.42 0.05", euler="0 0.54 0", material="mat_bin_recycling")
 
-    # Swing set A-frame
     sx, sy = w * 0.18, -d * 0.12
-    add_geom(body, name=f"{name}_swing_bar", type="capsule", fromto=f"{sx - 1.3:.3f} {sy:.3f} 2.2 {sx + 1.3:.3f} {sy:.3f} 2.2", size="0.045", material="mat_metal")
-    for side in (-1.3, 1.3):
-        add_geom(body, type="capsule", fromto=f"{sx + side:.3f} {sy:.3f} 2.2 {sx + side:.3f} {sy - 0.85:.3f} 0.0", size="0.04", material="mat_metal")
-        add_geom(body, type="capsule", fromto=f"{sx + side:.3f} {sy:.3f} 2.2 {sx + side:.3f} {sy + 0.85:.3f} 0.0", size="0.04", material="mat_metal")
-    for seat_x in (-0.55, 0.55):
-        add_geom(body, type="box", pos=f"{sx + seat_x:.3f} {sy:.3f} 0.55", size="0.22 0.10 0.025", material="mat_bin_hazardous", contype="0", conaffinity="0")
-        add_geom(body, type="capsule", fromto=f"{sx + seat_x - 0.18:.3f} {sy:.3f} 0.58 {sx + seat_x - 0.18:.3f} {sy:.3f} 2.18", size="0.012", material="mat_metal", contype="0", conaffinity="0")
-        add_geom(body, type="capsule", fromto=f"{sx + seat_x + 0.18:.3f} {sy:.3f} 0.58 {sx + seat_x + 0.18:.3f} {sy:.3f} 2.18", size="0.012", material="mat_metal", contype="0", conaffinity="0")
+    add_geom(body, name=f"{name}_swing_bar", type="capsule", fromto=f"{sx - 2.2:.3f} {sy:.3f} 3.0 {sx + 2.2:.3f} {sy:.3f} 3.0", size="0.065", material="mat_metal")
+    for side in (-2.2, 2.2):
+        add_geom(body, type="capsule", fromto=f"{sx + side:.3f} {sy:.3f} 3.0 {sx + side:.3f} {sy - 1.25:.3f} -0.60", size="0.055", material="mat_metal")
+        add_geom(body, type="capsule", fromto=f"{sx + side:.3f} {sy:.3f} 3.0 {sx + side:.3f} {sy + 1.25:.3f} -0.60", size="0.055", material="mat_metal")
+    for seat_x in (-0.85, 0.85):
+        add_geom(body, type="box", pos=f"{sx + seat_x:.3f} {sy:.3f} 0.72", size="0.30 0.14 0.035", material="mat_bin_hazardous", contype="0", conaffinity="0")
+        add_geom(body, type="capsule", fromto=f"{sx + seat_x - 0.24:.3f} {sy:.3f} 0.76 {sx + seat_x - 0.24:.3f} {sy:.3f} 2.98", size="0.018", material="mat_metal", contype="0", conaffinity="0")
+        add_geom(body, type="capsule", fromto=f"{sx + seat_x + 0.24:.3f} {sy:.3f} 0.76 {sx + seat_x + 0.24:.3f} {sy:.3f} 2.98", size="0.018", material="mat_metal", contype="0", conaffinity="0")
 
 
 # ---------------------------------------------------------------------------
-# Main Builder
+# Lake Exclusion Circles & Reachable Grid
+# ---------------------------------------------------------------------------
+
+def build_lake_exclusion_circles(
+    lake_outers: Sequence[Sequence[Point2D]], spacing: float = 12.0
+) -> List[Dict[str, Any]]:
+    circles: List[Dict[str, Any]] = []
+    cid = 0
+    for poly in lake_outers:
+        xs = [p[0] for p in poly]
+        ys = [p[1] for p in poly]
+        gx = min(xs) + spacing * 0.5
+        while gx <= max(xs):
+            gy = min(ys) + spacing * 0.5
+            while gy <= max(ys):
+                if point_in_polygon((gx, gy), poly):
+                    d_edge = point_to_polygon_edge_dist((gx, gy), poly)
+                    rad = max(3.5, min(spacing * 0.85, d_edge + 1.0))
+                    circles.append({"id": f"lake_zone_{cid}", "type": "water", "x": round(gx, 2), "y": round(gy, 2), "radius": round(rad, 2)})
+                    cid += 1
+                gy += spacing
+            gx += spacing
+    return circles
+
+
+def build_reachable_grid(
+    xmin: float,
+    xmax: float,
+    ymin: float,
+    ymax: float,
+    park_lookup: ParkMaskLookup,
+    obstacles: Dict[str, Any],
+    terrain: TerrainField,
+    resolution: float = 2.0,
+    robot_radius: float = 0.65,
+    lake_buffer: float = 2.0,
+    max_walkable_slope_deg: float = 22.0,
+    seed_candidates: Sequence[Point2D] = (),
+) -> Tuple[int, int, float, Set[Tuple[int, int]]]:
+    nx = int(round((xmax - xmin) / resolution))
+    ny = int(round((ymax - ymin) / resolution))
+
+    xs = xmin + (np.arange(nx) + 0.5) * resolution
+    ys = ymin + (np.arange(ny) + 0.5) * resolution
+    blocked = np.zeros((nx, ny), dtype=bool)
+
+    for ix in range(nx):
+        wx = float(xs[ix])
+        for iy in range(ny):
+            wy = float(ys[iy])
+            if not park_lookup.contains(wx, wy) or terrain.get_slope_deg(wx, wy) > max_walkable_slope_deg:
+                blocked[ix, iy] = True
+
+    def mark_poly(poly: Sequence[Sequence[float]], buf: float) -> None:
+        if len(poly) < 3:
+            return
+        pxs = [p[0] for p in poly]
+        pys = [p[1] for p in poly]
+        ix0 = max(0, int(math.floor((min(pxs) - buf - xmin) / resolution)))
+        ix1 = min(nx - 1, int(math.ceil((max(pxs) + buf - xmin) / resolution)))
+        iy0 = max(0, int(math.floor((min(pys) - buf - ymin) / resolution)))
+        iy1 = min(ny - 1, int(math.ceil((max(pys) + buf - ymin) / resolution)))
+        poly_t = [(float(p[0]), float(p[1])) for p in poly]
+        for ix in range(ix0, ix1 + 1):
+            wx = float(xs[ix])
+            for iy in range(iy0, iy1 + 1):
+                if blocked[ix, iy]:
+                    continue
+                pt = (wx, float(ys[iy]))
+                if point_in_polygon(pt, poly_t) or point_to_polygon_edge_dist(pt, poly_t) < buf:
+                    blocked[ix, iy] = True
+
+    for lp in obstacles["lake_polygons"]:
+        mark_poly(lp["polygon"], lake_buffer)
+    for po in obstacles["polygons"]:
+        mark_poly(po["polygon"], robot_radius)
+    for st in obstacles["stream_segments"]:
+        p0, p1 = tuple(st["p0"]), tuple(st["p1"])
+        buf = float(st["half_width"]) + robot_radius
+        ix0 = max(0, int(math.floor((min(p0[0], p1[0]) - buf - xmin) / resolution)))
+        ix1 = min(nx - 1, int(math.ceil((max(p0[0], p1[0]) + buf - xmin) / resolution)))
+        iy0 = max(0, int(math.floor((min(p0[1], p1[1]) - buf - ymin) / resolution)))
+        iy1 = min(ny - 1, int(math.ceil((max(p0[1], p1[1]) + buf - ymin) / resolution)))
+        for ix in range(ix0, ix1 + 1):
+            for iy in range(iy0, iy1 + 1):
+                if not blocked[ix, iy] and point_to_segment_dist((float(xs[ix]), float(ys[iy])), p0, p1) < buf:
+                    blocked[ix, iy] = True
+    for bo in obstacles["boxes"]:
+        bx, by = float(bo["x"]), float(bo["y"])
+        hx, hy, yaw = float(bo["half_x"]), float(bo["half_y"]), float(bo["yaw"])
+        rad_bb = math.hypot(hx, hy) + robot_radius + 0.2
+        ix0 = max(0, int(math.floor((bx - rad_bb - xmin) / resolution)))
+        ix1 = min(nx - 1, int(math.ceil((bx + rad_bb - xmin) / resolution)))
+        iy0 = max(0, int(math.floor((by - rad_bb - ymin) / resolution)))
+        iy1 = min(ny - 1, int(math.ceil((by + rad_bb - ymin) / resolution)))
+        for ix in range(ix0, ix1 + 1):
+            for iy in range(iy0, iy1 + 1):
+                if not blocked[ix, iy] and point_in_obb((float(xs[ix]), float(ys[iy])), bx, by, hx, hy, yaw, margin=robot_radius):
+                    blocked[ix, iy] = True
+    for co in obstacles["circles"]:
+        cx, cy = float(co["x"]), float(co["y"])
+        rr = float(co["radius"]) + robot_radius
+        ix0 = max(0, int(math.floor((cx - rr - xmin) / resolution)))
+        ix1 = min(nx - 1, int(math.ceil((cx + rr - xmin) / resolution)))
+        iy0 = max(0, int(math.floor((cy - rr - ymin) / resolution)))
+        iy1 = min(ny - 1, int(math.ceil((cy + rr - ymin) / resolution)))
+        if ix0 <= ix1 and iy0 <= iy1:
+            dx2 = (xs[ix0 : ix1 + 1] - cx) ** 2
+            dy2 = (ys[iy0 : iy1 + 1] - cy) ** 2
+            blocked[ix0 : ix1 + 1, iy0 : iy1 + 1] |= (dx2[:, None] + dy2[None, :]) < rr * rr
+
+    def xy_to_cell(x: float, y: float) -> Tuple[int, int]:
+        return (
+            max(0, min(nx - 1, int(math.floor((x - xmin) / resolution)))),
+            max(0, min(ny - 1, int(math.floor((y - ymin) / resolution)))),
+        )
+
+    best_comp: Set[Tuple[int, int]] = set()
+    nbrs = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+    for sx, sy in seed_candidates:
+        sc = xy_to_cell(sx, sy)
+        if blocked[sc[0], sc[1]] or sc in best_comp:
+            continue
+        vis: Set[Tuple[int, int]] = {sc}
+        q: deque[Tuple[int, int]] = deque([sc])
+        while q:
+            cx, cy = q.popleft()
+            for dx, dy in nbrs:
+                nx_, ny_ = cx + dx, cy + dy
+                if 0 <= nx_ < nx and 0 <= ny_ < ny and not blocked[nx_, ny_]:
+                    if dx != 0 and dy != 0 and (blocked[cx + dx, cy] or blocked[cx, cy + dy]):
+                        continue
+                    nxt = (nx_, ny_)
+                    if nxt not in vis:
+                        vis.add(nxt)
+                        q.append(nxt)
+        if len(vis) > len(best_comp):
+            best_comp = vis
+
+    return nx, ny, resolution, best_comp
+
+
+# ---------------------------------------------------------------------------
+# Main Full-Scale Park Builder
 # ---------------------------------------------------------------------------
 
 def build_park(
-    osm_path: Path,
-    out_path: Path,
-    world_size_m: float = DEFAULT_WORLD_SIZE_M,
-    raw_span_m: float = DEFAULT_RAW_SPAN_M,
-    center_lat: float = DEFAULT_CENTER_LAT,
-    center_lon: float = DEFAULT_CENTER_LON,
+    mapping_dir: Path = DEFAULT_MAPPING_DIR,
+    osm_override: Optional[Path] = None,
+    out_path: Path = Path("park.xml"),
     num_litter: int = DEFAULT_NUM_LITTER,
+    tex_size: int = DEFAULT_TEX_SIZE,
+    hfield_max_res: int = DEFAULT_HFIELD_MAX_RES,
     seed: int = 42,
 ) -> None:
-    scale = world_size_m / raw_span_m
-    half = world_size_m * 0.5
+    assets_found = discover_mapping_assets(mapping_dir, osm_override=osm_override)
+    osm_path = assets_found["osm"]
+    if osm_path is None or not osm_path.exists():
+        raise FileNotFoundError(f"No .osm file found in '{mapping_dir}' or workspace root.")
+
     rng = random.Random(seed)
+    out_dir = out_path.parent
 
-    nodes_xy, node_tags, ways, relations = parse_osm(osm_path, center_lat, center_lon, scale)
+    # 1. Parse raw OSM in WGS84 lat/lon first to determine the exact full Highams Park boundary
+    tree = ET.parse(osm_path)
+    root = tree.getroot()
+    b_el = root.find("bounds")
+    osm_minlat = float(b_el.attrib["minlat"]) if b_el is not None else 51.6083
+    osm_maxlat = float(b_el.attrib["maxlat"]) if b_el is not None else 51.6172
+    osm_minlon = float(b_el.attrib["minlon"]) if b_el is not None else 0.0070
+    osm_maxlon = float(b_el.attrib["maxlon"]) if b_el is not None else 0.0172
 
-    # 1. Extract Highams Park Boating Lake (multipolygon natural=water / water=lake) & island
-    lake_outers: List[List[Point2D]] = []
-    lake_islands: List[List[Point2D]] = []
-    for rid, (members, tags) in relations.items():
-        if tags.get("natural") == "water" or tags.get("water") in ("lake", "pond"):
-            outer_ways = [ways[mid][0] for mtype, mid, role in members if mtype == "way" and role == "outer" and mid in ways]
-            inner_ways = [ways[mid][0] for mtype, mid, role in members if mtype == "way" and role == "inner" and mid in ways]
-            for ring in stitch_way_chains(outer_ways):
-                pts = [nodes_xy[nid] for nid in ring if nid in nodes_xy]
-                clipped = clip_polygon_to_box(pts, -half, -half, half, half)
-                if len(clipped) >= 3 and abs(signed_area(clipped)) > 1.0:
-                    lake_outers.append(clipped)
-            for ring in stitch_way_chains(inner_ways):
-                pts = [nodes_xy[nid] for nid in ring if nid in nodes_xy]
-                clipped = clip_polygon_to_box(pts, -half, -half, half, half)
-                if len(clipped) >= 3 and abs(signed_area(clipped)) > 0.2:
-                    lake_islands.append(clipped)
+    nodes_ll: Dict[str, Tuple[float, float]] = {}
+    node_tags: Dict[str, Dict[str, str]] = {}
+    for n in root.findall("node"):
+        nid = n.attrib["id"]
+        nodes_ll[nid] = (float(n.attrib["lat"]), float(n.attrib["lon"]))
+        tags = {t.attrib["k"]: t.attrib["v"] for t in n.findall("tag")}
+        if tags:
+            node_tags[nid] = tags
 
-    # Also catch any standalone closed water ways inside the crop
-    for wid, (nds, tags) in ways.items():
-        if (tags.get("natural") == "water" or tags.get("water") in ("lake", "pond")) and len(nds) >= 4 and nds[0] == nds[-1]:
-            pts = [nodes_xy[nid] for nid in nds if nid in nodes_xy]
-            clipped = clip_polygon_to_box(pts, -half, -half, half, half)
-            if len(clipped) >= 3 and abs(signed_area(clipped)) > 1.0:
-                lake_outers.append(clipped)
+    ways: Dict[str, Tuple[List[str], Dict[str, str]]] = {}
+    for w in root.findall("way"):
+        ways[w.attrib["id"]] = (
+            [nd.attrib["ref"] for nd in w.findall("nd")],
+            {t.attrib["k"]: t.attrib["v"] for t in w.findall("tag")},
+        )
 
-    # 2. Extract park boundary polygon (leisure=park) for filtering park buildings vs external houses
-    park_polys: List[List[Point2D]] = []
+    relations: Dict[str, Tuple[List[Tuple[str, str, str]], Dict[str, str]]] = {}
+    for r in root.findall("relation"):
+        relations[r.attrib["id"]] = (
+            [(m.attrib["type"], m.attrib["ref"], m.attrib.get("role", "")) for m in r.findall("member")],
+            {t.attrib["k"]: t.attrib["v"] for t in r.findall("tag")},
+        )
+
+    # Identify core Highams Park polygons in lat/lon:
+    #   - The Highams Park (`leisure=park`, Highams Park)
+    #   - Highams Park Boating Lake (`natural=water`, `water=lake`)
+    #   - Adjacent park woodland polygons that stay cleanly within the OSM Highams Park extract
+    #     (excludes vast external Epping Forest ways extending >1km outside the OSM bounds)
+    def ring_within_extract(ring_nids: Sequence[str], pad_lat: float = 0.0005, pad_lon: float = 0.0008) -> bool:
+        pts = [nodes_ll[nid] for nid in ring_nids if nid in nodes_ll]
+        if len(pts) < 3:
+            return False
+        lats = [p[0] for p in pts]
+        lons = [p[1] for p in pts]
+        return (
+            min(lats) >= osm_minlat - pad_lat
+            and max(lats) <= osm_maxlat + pad_lat
+            and min(lons) >= osm_minlon - pad_lon
+            and max(lons) <= osm_maxlon + pad_lon
+        )
+
+    core_park_nids: List[List[str]] = []
+    lake_outer_nids: List[List[str]] = []
+    lake_island_nids: List[List[str]] = []
+    woodland_candidate_nids: List[Tuple[List[str], List[List[str]]]] = []
+    grass_meadow_nids: List[List[str]] = []
+
     for wid, (nds, tags) in ways.items():
         if tags.get("leisure") == "park" and len(nds) >= 4:
-            pts = [nodes_xy[nid] for nid in nds if nid in nodes_xy]
-            park_polys.append(pts)
+            if "highams" in tags.get("name", "").lower() or ring_within_extract(nds):
+                core_park_nids.append(nds)
+        elif tags.get("landuse") in ("grass", "meadow") and len(nds) >= 4 and ring_within_extract(nds):
+            grass_meadow_nids.append(nds)
+        elif (tags.get("natural") == "wood" or tags.get("landuse") == "forest") and len(nds) >= 4:
+            if ring_within_extract(nds):
+                woodland_candidate_nids.append((nds, []))
 
-    # 3. Extract woodland regions (multipolygons + closed ways with natural=wood / landuse=forest)
-    # Each entry is (outer_poly, list_of_inner_hole_polys)
-    woodland_regions: List[Tuple[List[Point2D], List[List[Point2D]]]] = []
     for rid, (members, tags) in relations.items():
-        if tags.get("natural") == "wood" or tags.get("landuse") == "forest":
-            outer_ways = [ways[mid][0] for mtype, mid, role in members if mtype == "way" and role == "outer" and mid in ways]
-            inner_ways = [ways[mid][0] for mtype, mid, role in members if mtype == "way" and role == "inner" and mid in ways]
-            inners = []
-            for ring in stitch_way_chains(inner_ways):
-                pts = [nodes_xy[nid] for nid in ring if nid in nodes_xy]
-                if len(pts) >= 3:
-                    inners.append(pts)
-            for ring in stitch_way_chains(outer_ways):
-                pts = [nodes_xy[nid] for nid in ring if nid in nodes_xy]
-                clipped = clip_polygon_to_box(pts, -half, -half, half, half)
-                if len(clipped) >= 3 and abs(signed_area(clipped)) > 2.0:
-                    woodland_regions.append((clipped, inners))
+        if tags.get("natural") == "water" or tags.get("water") in ("lake", "pond"):
+            ow = [ways[mid][0] for mt, mid, role in members if mt == "way" and role == "outer" and mid in ways]
+            iw = [ways[mid][0] for mt, mid, role in members if mt == "way" and role == "inner" and mid in ways]
+            for ring in stitch_way_chains(ow):
+                if ring_within_extract(ring):
+                    lake_outer_nids.append(ring)
+            for ring in stitch_way_chains(iw):
+                if ring_within_extract(ring):
+                    lake_island_nids.append(ring)
+        elif tags.get("natural") == "wood" or tags.get("landuse") == "forest":
+            ow = [ways[mid][0] for mt, mid, role in members if mt == "way" and role == "outer" and mid in ways]
+            iw = [ways[mid][0] for mt, mid, role in members if mt == "way" and role == "inner" and mid in ways]
+            inners = [ring for ring in stitch_way_chains(iw) if len(ring) >= 3]
+            for ring in stitch_way_chains(ow):
+                if ring_within_extract(ring):
+                    woodland_candidate_nids.append((ring, inners))
 
-    for wid, (nds, tags) in ways.items():
-        if (tags.get("natural") == "wood" or tags.get("landuse") == "forest") and len(nds) >= 4:
-            pts = [nodes_xy[nid] for nid in nds if nid in nodes_xy]
-            clipped = clip_polygon_to_box(pts, -half, -half, half, half)
-            if len(clipped) >= 3 and abs(signed_area(clipped)) > 1.0:
-                woodland_regions.append((clipped, []))
+    # Keep only woodland polygons that touch or are directly adjacent to Highams Park or Highams Park Lake
+    # (excludes detached eastern/golf-course woods across Montalt Rd / Woodford Golf Club)
+    ref_lats = [nodes_ll[nid][0] for r in (core_park_nids + lake_outer_nids) for nid in r if nid in nodes_ll]
+    ref_lons = [nodes_ll[nid][1] for r in (core_park_nids + lake_outer_nids) for nid in r if nid in nodes_ll]
+    lake_lon_max = max(nodes_ll[nid][1] for r in lake_outer_nids for nid in r if nid in nodes_ll)
+    park_lon_min = min(nodes_ll[nid][1] for r in core_park_nids for nid in r if nid in nodes_ll)
+    park_lat_min = min(ref_lats)
 
-    # 4. Extract footpaths, plazas, bridges, streams, playgrounds, pier, buildings, fences
-    footpath_segments: List[Tuple[str, Segment2D, str, float]] = []  # (wid, seg, surface_mat, width)
+    selected_woodland_nids: List[Tuple[List[str], List[List[str]]]] = []
+    for outer, inners in woodland_candidate_nids:
+        pts = [nodes_ll[nid] for nid in outer if nid in nodes_ll]
+        if len(pts) < 3:
+            continue
+        w_min_lon = min(p[1] for p in pts)
+        w_max_lon = max(p[1] for p in pts)
+        w_min_lat = min(p[0] for p in pts)
+        # Woodland belongs to Highams Park if it borders the lake or west/south-east side of The Highams Park
+        # (rejects eastern Woodford Golf Club woodland located well east of lake & north of meadow)
+        if w_min_lon <= park_lon_min + 0.0012 and w_max_lon >= min(ref_lons) - 0.0020 and w_min_lat >= park_lat_min - 0.0005:
+            selected_woodland_nids.append((outer, inners))
+
+    # Compute true 1:1 full-park geographic center & bounding box
+    all_park_ll: List[Tuple[float, float]] = []
+    for ring in core_park_nids + lake_outer_nids + [o for o, _ in selected_woodland_nids]:
+        for nid in ring:
+            if nid in nodes_ll:
+                all_park_ll.append(nodes_ll[nid])
+
+    center_lat = 0.5 * (min(p[0] for p in all_park_ll) + max(p[0] for p in all_park_ll))
+    center_lon = 0.5 * (min(p[1] for p in all_park_ll) + max(p[1] for p in all_park_ll))
+    m_per_deg_lat = 110540.0
+    m_per_deg_lon = 111320.0 * math.cos(math.radians(center_lat))
+
+    # Project EVERY node at true 1:1 scale (1.0 m in OSM = 1.0 m in MuJoCo!)
+    nodes_xy: Dict[str, Point2D] = {
+        nid: ((lon - center_lon) * m_per_deg_lon, (lat - center_lat) * m_per_deg_lat)
+        for nid, (lat, lon) in nodes_ll.items()
+    }
+
+    park_meadow_polys: List[List[Point2D]] = [
+        clean_polygon([nodes_xy[nid] for nid in ring if nid in nodes_xy])
+        for ring in core_park_nids
+    ]
+    lake_outers: List[List[Point2D]] = [
+        clean_polygon([nodes_xy[nid] for nid in ring if nid in nodes_xy])
+        for ring in lake_outer_nids
+    ]
+    lake_islands: List[List[Point2D]] = [
+        clean_polygon([nodes_xy[nid] for nid in ring if nid in nodes_xy])
+        for ring in lake_island_nids
+    ]
+    park_woodland_regions: List[Tuple[List[Point2D], List[List[Point2D]]]] = []
+    for outer, inners in selected_woodland_nids:
+        o_pts = clean_polygon([nodes_xy[nid] for nid in outer if nid in nodes_xy])
+        i_pts = [clean_polygon([nodes_xy[nid] for nid in h if nid in nodes_xy]) for h in inners]
+        i_pts = [h for h in i_pts if len(h) >= 3]
+        if len(o_pts) >= 3:
+            park_woodland_regions.append((o_pts, i_pts))
+
+    # Include any explicit landuse=grass/meadow polygons strictly inside the main park
+    for ring in grass_meadow_nids:
+        pts = clean_polygon([nodes_xy[nid] for nid in ring if nid in nodes_xy])
+        if len(pts) >= 3:
+            cx = sum(p[0] for p in pts) / len(pts)
+            cy = sum(p[1] for p in pts) / len(pts)
+            if any(point_in_polygon((cx, cy), mp) for mp in park_meadow_polys):
+                park_meadow_polys.append(pts)
+
+    # Full-park world bounding box (symmetric around (0, 0) for MuJoCo <hfield>!)
+    all_park_xy = (
+        [p for poly in park_meadow_polys for p in poly]
+        + [p for poly in lake_outers for p in poly]
+        + [p for outer, _ in park_woodland_regions for p in outer]
+    )
+    half_x = math.ceil(max(abs(p[0]) for p in all_park_xy) + DEFAULT_PARK_MARGIN_M)
+    half_y = math.ceil(max(abs(p[1]) for p in all_park_xy) + DEFAULT_PARK_MARGIN_M)
+    xmin, xmax = -float(half_x), float(half_x)
+    ymin, ymax = -float(half_y), float(half_y)
+
+    # Preliminary coarse park mask (used for strict park-only clipping of footpaths/props)
+    park_union_polys: List[List[Point2D]] = (
+        list(park_meadow_polys)
+        + list(lake_outers)
+        + [outer for outer, _ in park_woodland_regions]
+    )
+
+    def _in_raw_park(pt: Point2D, tol: float = 4.0) -> bool:
+        for poly in park_union_polys:
+            if point_in_polygon(pt, poly) or point_to_polygon_edge_dist(pt, poly) <= tol:
+                return True
+        return False
+
+    # 2. Extract ONLY in-park footpaths, plazas, bridges, streams, playgrounds, pier, buildings, fences, trees
+    footpath_segments: List[Tuple[str, Segment2D, str, float]] = []
     all_path_segs_only: List[Segment2D] = []
     plaza_polys: List[Tuple[str, List[Point2D]]] = []
     bridges: List[Tuple[str, Segment2D]] = []
     streams: List[Segment2D] = []
     playgrounds: List[Tuple[str, List[Point2D]]] = []
     piers: List[Tuple[str, List[Point2D]]] = []
-    fences: List[Segment2D] = []
+    osm_fences: List[Segment2D] = []
     cafe_buildings: List[Tuple[str, List[Point2D]]] = []
     shed_buildings: List[Tuple[str, List[Point2D]]] = []
+    osm_tree_row_pts: List[Point2D] = []
 
     for wid, (nds, tags) in ways.items():
         pts = [nodes_xy[nid] for nid in nds if nid in nodes_xy]
@@ -1047,33 +1655,45 @@ def build_park(
         hw = tags.get("highway", "")
         surface = tags.get("surface", "")
 
-        # Pedestrian area / cafe plaza
-        if hw == "pedestrian" and tags.get("area") == "yes" and len(pts) >= 3:
-            clipped = clip_polygon_to_box(pts, -half, -half, half, half)
-            if len(clipped) >= 3 and abs(signed_area(clipped)) > 0.5:
-                plaza_polys.append((wid, clipped))
+        # Mapped tree rows inside park
+        if tags.get("natural") == "tree_row":
+            for i in range(len(pts) - 1):
+                a, b = pts[i], pts[i + 1]
+                L = math.hypot(b[0] - a[0], b[1] - a[1])
+                steps = max(1, int(L / 10.0))
+                for k in range(steps + 1):
+                    t = k / steps
+                    p = (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
+                    if _in_raw_park(p, tol=2.0):
+                        osm_tree_row_pts.append(p)
             continue
 
-        # Footpaths / trails / bridges
-        if hw in ("footway", "path", "bridleway", "cycleway", "pedestrian", "steps"):
+        # Pedestrian area / Cafe plaza
+        if hw == "pedestrian" and tags.get("area") == "yes" and len(pts) >= 3:
+            cxy = (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
+            if _in_raw_park(cxy, tol=8.0):
+                plaza_polys.append((wid, clean_polygon(pts)))
+            continue
+
+        # Footpaths / trails / tracks / cycleways / bridges — strictly inside park!
+        if hw in ("footway", "path", "bridleway", "cycleway", "track", "pedestrian", "steps"):
             if tags.get("footway") == "crossing":
                 continue
             is_bridge = tags.get("bridge") == "yes"
-            if surface in ("dirt", "unpaved"):
-                mat = "mat_dirt"
-                width = 1.45
-            elif surface in ("gravel", "compacted"):
-                mat = "mat_gravel"
-                width = 1.80
+            if surface in ("dirt", "unpaved", "earth", "mud"):
+                mat, width = "mat_dirt", 2.0
+            elif surface in ("gravel", "compacted", "fine_gravel"):
+                mat, width = "mat_gravel", 2.4
             else:
-                mat = "mat_asphalt"
-                width = 2.05
+                mat, width = "mat_asphalt", 2.8
             for i in range(len(pts) - 1):
-                seg = clip_segment_to_box(pts[i], pts[i + 1], -half, -half, half, half)
-                if seg is None:
+                a, b = pts[i], pts[i + 1]
+                if math.hypot(b[0] - a[0], b[1] - a[1]) < 0.25:
                     continue
-                if math.hypot(seg[1][0] - seg[0][0], seg[1][1] - seg[0][1]) < 0.15:
+                mid = (0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]))
+                if not (_in_raw_park(mid, tol=5.5) and (_in_raw_park(a, tol=8.0) or _in_raw_park(b, tol=8.0))):
                     continue
+                seg = (a, b)
                 if is_bridge:
                     bridges.append((wid, seg))
                 else:
@@ -1081,258 +1701,226 @@ def build_park(
                 all_path_segs_only.append(seg)
             continue
 
-        # Streams (River Ching) outside the lake
+        # Streams (River Ching) strictly inside park & outside lake
         if tags.get("waterway") == "stream" and tags.get("tunnel") != "culvert":
             for i in range(len(pts) - 1):
-                seg = clip_segment_to_box(pts[i], pts[i + 1], -half, -half, half, half)
-                if seg is not None:
-                    mid = (0.5 * (seg[0][0] + seg[1][0]), 0.5 * (seg[0][1] + seg[1][1]))
-                    if not any(point_in_polygon(mid, lp) for lp in lake_outers):
-                        streams.append(seg)
+                a, b = pts[i], pts[i + 1]
+                mid = (0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]))
+                if _in_raw_park(mid, tol=2.0) and not any(point_in_polygon(mid, lp) for lp in lake_outers):
+                    streams.append((a, b))
             continue
 
         # Pier
         if tags.get("man_made") == "pier" and len(pts) >= 3:
-            clipped = clip_polygon_to_box(pts, -half, -half, half, half)
-            if len(clipped) >= 3:
-                piers.append((wid, clipped))
+            cxy = (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
+            if _in_raw_park(cxy, tol=5.0):
+                piers.append((wid, clean_polygon(pts)))
             continue
 
-        # Playgrounds
+        # Playgrounds strictly inside park
         if tags.get("leisure") == "playground" and len(pts) >= 3:
-            clipped = clip_polygon_to_box(pts, -half, -half, half, half)
-            if len(clipped) >= 3 and abs(signed_area(clipped)) > 1.0:
-                playgrounds.append((wid, clipped))
+            cxy = (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
+            if _in_raw_park(cxy, tol=2.0):
+                playgrounds.append((wid, clean_polygon(pts)))
             continue
 
-        # Fences
+        # OSM barrier=fence strictly inside/bordering park
         if tags.get("barrier") == "fence":
             for i in range(len(pts) - 1):
-                seg = clip_segment_to_box(pts[i], pts[i + 1], -half, -half, half, half)
-                if seg is not None:
-                    fences.append(seg)
+                a, b = pts[i], pts[i + 1]
+                mid = (0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]))
+                if _in_raw_park(mid, tol=6.0):
+                    osm_fences.append((a, b))
             continue
 
-        # Park Buildings (Cafe, Boat Center, Park Sheds — exclude external residential houses)
+        # Park Buildings ONLY (Humphry's Cafe, Boat Center, in-park sheds — ZERO external houses!)
         if "building" in tags and len(pts) >= 3:
-            clipped = clip_polygon_to_box(pts, -half, -half, half, half)
-            if len(clipped) < 3:
+            poly_c = clean_polygon(pts)
+            if len(poly_c) < 3:
                 continue
-            cx = sum(p[0] for p in clipped) / len(clipped)
-            cy = sum(p[1] for p in clipped) / len(clipped)
-            if not (-half + 1.0 <= cx <= half - 1.0 and -half + 1.0 <= cy <= half - 1.0):
-                continue
+            cx = sum(p[0] for p in poly_c) / len(poly_c)
+            cy = sum(p[1] for p in poly_c) / len(poly_c)
             if tags.get("amenity") == "cafe" or "humphry" in tags.get("name", "").lower():
-                cafe_buildings.append((wid, clipped))
-            elif tags.get("building") == "shed" or "boat" in tags.get("name", "").lower():
-                shed_buildings.append((wid, clipped))
-            elif any(point_in_polygon((cx, cy), pp) for pp in park_polys):
-                shed_buildings.append((wid, clipped))
+                cafe_buildings.append((wid, poly_c))
+            elif (tags.get("building") == "shed" or "boat" in tags.get("name", "").lower()) and _in_raw_park((cx, cy), tol=8.0):
+                shed_buildings.append((wid, poly_c))
+            elif any(point_in_polygon((cx, cy), mp) for mp in park_meadow_polys):
+                shed_buildings.append((wid, poly_c))
 
-    # 5. Extract OSM tagged point features inside crop
+    # Extract strictly in-park OSM point features
     osm_benches: List[Tuple[str, Point2D]] = []
     osm_trees: List[Tuple[str, Point2D]] = []
     osm_bike_racks: List[Tuple[str, Point2D]] = []
-
     for nid, tags in node_tags.items():
-        x, y = nodes_xy[nid]
-        if not (-half + 1.0 <= x <= half - 1.0 and -half + 1.0 <= y <= half - 1.0):
+        pt = nodes_xy[nid]
+        if not _in_raw_park(pt, tol=4.0):
             continue
         if tags.get("amenity") == "bench":
-            osm_benches.append((nid, (x, y)))
+            osm_benches.append((nid, pt))
         elif tags.get("natural") == "tree":
-            osm_trees.append((nid, (x, y)))
+            osm_trees.append((nid, pt))
         elif tags.get("amenity") == "bicycle_parking":
-            osm_bike_racks.append((nid, (x, y)))
+            osm_bike_racks.append((nid, pt))
+
+    # 3. Procedurally render crisp 2048x2048 stylized satellite ground texture (`park_ground_tex.png`)
+    ground_tex_path = out_dir / "park_ground_tex.png"
+    park_mask_2d = render_procedural_ground_texture(
+        out_path=ground_tex_path,
+        xmin=xmin,
+        xmax=xmax,
+        ymin=ymin,
+        ymax=ymax,
+        park_meadow_polys=park_meadow_polys,
+        park_woodland_regions=park_woodland_regions,
+        lake_outers=lake_outers,
+        lake_islands=lake_islands,
+        streams=streams,
+        plaza_polys=plaza_polys,
+        playgrounds=playgrounds,
+        footpath_segments=footpath_segments,
+        bridges=bridges,
+        tex_size=tex_size,
+    )
+    park_lookup = ParkMaskLookup(park_mask_2d, xmin, xmax, ymin, ymax)
+
+    # 4. Build real 3D Terrain Heightfield from DEFRA 1m LiDAR DTM
+    terrain = build_terrain_field(
+        xmin=xmin,
+        xmax=xmax,
+        ymin=ymin,
+        ymax=ymax,
+        center_lat=center_lat,
+        center_lon=center_lon,
+        park_mask_polys=park_union_polys,
+        lake_outers=lake_outers,
+        lake_islands=lake_islands,
+        dtm_tif=assets_found["dtm_tif"],
+        dtm_tfw=assets_found["dtm_tfw"],
+        max_res=hfield_max_res,
+    )
+
+    hfield_npy_path = out_dir / "park_heightfield.npy"
+    hfield_json_path = out_dir / "park_heightfield.json"
+    np.save(hfield_npy_path, terrain.heights)
+    hfield_meta = {
+        "file": hfield_npy_path.name,
+        "row_order": "north_to_south",
+        "nrow": terrain.nrow,
+        "ncol": terrain.ncol,
+        "xmin": round(xmin, 3),
+        "xmax": round(xmax, 3),
+        "ymin": round(ymin, 3),
+        "ymax": round(ymax, 3),
+        "z_min": round(terrain.z_min, 4),
+        "z_max": round(terrain.z_max, 4),
+        "z_lake": round(terrain.z_lake, 4),
+        "width_m": round(xmax - xmin, 2),
+        "height_m": round(ymax - ymin, 2),
+        "scale": 1.0,
+        "center_lat": center_lat,
+        "center_lon": center_lon,
+        "source": terrain.source,
+    }
+    hfield_json_path.write_text(json.dumps(hfield_meta, indent=2) + "\n", encoding="utf-8")
 
     # -----------------------------------------------------------------------
-    # Assemble MJCF XML Tree
+    # Assemble MuJoCo 4.0 MJCF XML
     # -----------------------------------------------------------------------
-    mjcf = ET.Element("mujoco", {"model": "highams_park"})
-
+    mjcf = ET.Element("mujoco", {"model": "highams_park_full"})
     ET.SubElement(mjcf, "compiler", {"angle": "radian", "autolimits": "true"})
     ET.SubElement(mjcf, "option", {"gravity": "0 0 -9.81", "timestep": "0.002"})
 
-    # Visual & default overview viewpoint settings
+    max_span = max(xmax - xmin, ymax - ymin)
+    mid_z = 0.5 * (terrain.z_min + terrain.z_max)
+
     visual = ET.SubElement(mjcf, "visual")
-    ET.SubElement(
-        visual,
-        "global",
-        {
-            "azimuth": "132",
-            "elevation": "-30",
-            "offwidth": "1920",
-            "offheight": "1080",
-        },
-    )
-    ET.SubElement(
-        visual,
-        "headlight",
-        {"ambient": "0.28 0.30 0.30", "diffuse": "0.45 0.45 0.45", "specular": "0.10 0.10 0.10"},
-    )
-    ET.SubElement(visual, "rgba", {"haze": "0.72 0.84 0.94 1"})
+    ET.SubElement(visual, "global", {"azimuth": "128", "elevation": "-32", "offwidth": "1920", "offheight": "1080"})
+    ET.SubElement(visual, "headlight", {"ambient": "0.30 0.31 0.30", "diffuse": "0.42 0.42 0.40", "specular": "0.05 0.05 0.05"})
+    ET.SubElement(visual, "rgba", {"haze": "0.78 0.87 0.96 1"})
     ET.SubElement(visual, "quality", {"shadowsize": "4096"})
-    ET.SubElement(visual, "map", {"znear": "0.05", "zfar": "500", "fogstart": "120", "fogend": "280"})
+    ET.SubElement(visual, "map", {"znear": "0.00025", "zfar": "12", "fogstart": "1400", "fogend": "3200"})
+    ET.SubElement(mjcf, "statistic", {"center": f"0 0 {mid_z:.2f}", "extent": f"{max_span * 0.56:.1f}"})
 
-    ET.SubElement(mjcf, "statistic", {"center": "0 0 1.5", "extent": "58"})
-
-    # Assets: skybox, textures, materials, and inline polygon meshes
     asset = ET.SubElement(mjcf, "asset")
-
-    # Skybox gradient (bright daytime sky)
     ET.SubElement(
         asset,
         "texture",
-        {
-            "type": "skybox",
-            "builtin": "gradient",
-            "rgb1": "0.42 0.69 0.95",
-            "rgb2": "0.86 0.93 0.99",
-            "width": "512",
-            "height": "512",
-        },
+        {"type": "skybox", "builtin": "gradient", "rgb1": "0.46 0.72 0.95", "rgb2": "0.87 0.93 0.99", "width": "512", "height": "512"},
     )
 
-    # Organic park grass lawn texture (rich natural British park turf)
+    # Full-scale 3D Terrain <hfield>
+    z_span = terrain.z_max - terrain.z_min
     ET.SubElement(
         asset,
-        "texture",
+        "hfield",
         {
-            "name": "tex_grass",
-            "type": "2d",
-            "builtin": "checker",
-            "rgb1": "0.19 0.36 0.15",
-            "rgb2": "0.21 0.39 0.17",
-            "mark": "random",
-            "markrgb": "0.16 0.31 0.12",
-            "random": "0.12",
-            "width": "512",
-            "height": "512",
+            "name": "park_hfield",
+            "nrow": str(terrain.nrow),
+            "ncol": str(terrain.ncol),
+            "elevation": terrain.normalized_elevation_string(),
+            "size": f"{half_x:.3f} {half_y:.3f} {z_span:.5f} 2.0",
         },
     )
 
-    # Subtle asphalt / stone noise texture for footpaths
-    ET.SubElement(
-        asset,
-        "texture",
-        {
-            "name": "tex_asphalt",
-            "type": "2d",
-            "builtin": "flat",
-            "rgb1": "0.39 0.41 0.43",
-            "mark": "random",
-            "markrgb": "0.33 0.35 0.37",
-            "random": "0.12",
-            "width": "256",
-            "height": "256",
-        },
-    )
+    # Matte procedural satellite-style ground texture draped 1:1 on <hfield>
+    ET.SubElement(asset, "texture", {"name": "tex_ground", "type": "2d", "file": ground_tex_path.name})
 
-    # Materials
     materials = [
-        ("mat_grass", {"texture": "tex_grass", "texrepeat": "28 28", "texuniform": "true", "specular": "0.04", "shininess": "0.08", "reflectance": "0.0"}),
-        ("mat_woodland_floor", {"rgba": "0.17 0.29 0.13 1", "specular": "0.04", "shininess": "0.08"}),
-        ("mat_island_grass", {"rgba": "0.21 0.37 0.16 1", "specular": "0.04", "shininess": "0.08"}),
-        ("mat_water", {"rgba": "0.10 0.35 0.56 0.96", "specular": "0.75", "shininess": "0.88", "reflectance": "0.20"}),
-        ("mat_asphalt", {"texture": "tex_asphalt", "texrepeat": "2 2", "texuniform": "true", "specular": "0.10", "shininess": "0.18"}),
-        ("mat_gravel", {"rgba": "0.55 0.51 0.44 1", "specular": "0.06", "shininess": "0.10"}),
-        ("mat_dirt", {"rgba": "0.45 0.38 0.29 1", "specular": "0.05", "shininess": "0.10"}),
-        ("mat_plaza", {"rgba": "0.54 0.52 0.49 1", "specular": "0.12", "shininess": "0.18"}),
-        ("mat_wood_trunk", {"rgba": "0.34 0.23 0.14 1", "specular": "0.08", "shininess": "0.1"}),
-        ("mat_foliage_1", {"rgba": "0.13 0.34 0.13 1", "specular": "0.05", "shininess": "0.10"}),
-        ("mat_foliage_2", {"rgba": "0.18 0.41 0.16 1", "specular": "0.06", "shininess": "0.12"}),
-        ("mat_foliage_3", {"rgba": "0.24 0.46 0.18 1", "specular": "0.06", "shininess": "0.12"}),
-        ("mat_bench_wood", {"rgba": "0.48 0.31 0.16 1", "specular": "0.12", "shininess": "0.2"}),
-        ("mat_bench_iron", {"rgba": "0.16 0.18 0.20 1", "specular": "0.45", "shininess": "0.5"}),
-        ("mat_cafe_wall", {"rgba": "0.80 0.74 0.63 1", "specular": "0.08", "shininess": "0.14"}),
-        ("mat_cafe_roof", {"rgba": "0.24 0.27 0.32 1", "specular": "0.20", "shininess": "0.3"}),
-        ("mat_cafe_awning", {"rgba": "0.70 0.20 0.17 1", "specular": "0.12", "shininess": "0.18"}),
-        ("mat_shed_wall", {"rgba": "0.36 0.26 0.18 1", "specular": "0.08", "shininess": "0.12"}),
-        ("mat_shed_roof", {"rgba": "0.22 0.24 0.23 1", "specular": "0.18", "shininess": "0.25"}),
-        ("mat_glass", {"rgba": "0.18 0.31 0.41 0.92", "specular": "0.85", "shininess": "0.9", "reflectance": "0.35"}),
-        ("mat_pier_wood", {"rgba": "0.52 0.38 0.24 1", "specular": "0.10", "shininess": "0.15"}),
-        ("mat_playground", {"rgba": "0.66 0.54 0.37 1", "specular": "0.05", "shininess": "0.1"}),
-        ("mat_metal", {"rgba": "0.54 0.57 0.60 1", "specular": "0.65", "shininess": "0.75"}),
-        ("mat_bin_pad", {"rgba": "0.46 0.47 0.48 1", "specular": "0.08", "shininess": "0.14"}),
-        # Colour-coded waste sorting bin materials
-        ("mat_bin_recycling", {"rgba": "0.10 0.44 0.84 1", "specular": "0.30", "shininess": "0.45"}),
-        ("mat_bin_recycling_lid", {"rgba": "0.24 0.60 0.94 1", "specular": "0.35", "shininess": "0.50"}),
-        ("mat_bin_nonrecycling", {"rgba": "0.18 0.19 0.21 1", "specular": "0.25", "shininess": "0.35"}),
-        ("mat_bin_nonrecycling_lid", {"rgba": "0.30 0.32 0.35 1", "specular": "0.30", "shininess": "0.40"}),
-        ("mat_bin_hazardous", {"rgba": "0.84 0.15 0.13 1", "specular": "0.35", "shininess": "0.50"}),
-        ("mat_bin_hazardous_accent", {"rgba": "0.95 0.78 0.06 1", "specular": "0.35", "shininess": "0.50"}),
+        ("mat_terrain", {"texture": "tex_ground", "texrepeat": "1 1", "texuniform": "false", "specular": "0", "shininess": "0", "reflectance": "0"}),
+        ("mat_water", {"rgba": "0.10 0.30 0.48 0.88", "specular": "0.28", "shininess": "0.35", "reflectance": "0.08"}),
+        ("mat_wood_trunk", {"rgba": "0.33 0.22 0.14 1", "specular": "0.04", "shininess": "0.06"}),
+        ("mat_fence_wood", {"rgba": "0.44 0.31 0.19 1", "specular": "0.05", "shininess": "0.08"}),
+        ("mat_fence_post", {"rgba": "0.35 0.24 0.14 1", "specular": "0.05", "shininess": "0.08"}),
+        # Natural varied British woodland green canopy shades
+        ("mat_foliage_1", {"rgba": "0.11 0.29 0.11 1", "specular": "0.03", "shininess": "0.06"}),
+        ("mat_foliage_2", {"rgba": "0.15 0.36 0.14 1", "specular": "0.04", "shininess": "0.08"}),
+        ("mat_foliage_3", {"rgba": "0.20 0.42 0.16 1", "specular": "0.04", "shininess": "0.08"}),
+        ("mat_foliage_4", {"rgba": "0.18 0.33 0.13 1", "specular": "0.03", "shininess": "0.06"}),
+        ("mat_foliage_5", {"rgba": "0.26 0.44 0.17 1", "specular": "0.04", "shininess": "0.08"}),
+        ("mat_foliage_6", {"rgba": "0.14 0.31 0.15 1", "specular": "0.03", "shininess": "0.06"}),
+        ("mat_bench_wood", {"rgba": "0.48 0.31 0.16 1", "specular": "0.10", "shininess": "0.16"}),
+        ("mat_bench_iron", {"rgba": "0.17 0.19 0.21 1", "specular": "0.35", "shininess": "0.4"}),
+        ("mat_cafe_wall", {"rgba": "0.82 0.76 0.66 1", "specular": "0.06", "shininess": "0.10"}),
+        ("mat_cafe_roof", {"rgba": "0.24 0.27 0.32 1", "specular": "0.16", "shininess": "0.22"}),
+        ("mat_cafe_awning", {"rgba": "0.72 0.20 0.17 1", "specular": "0.10", "shininess": "0.14"}),
+        ("mat_shed_wall", {"rgba": "0.38 0.28 0.19 1", "specular": "0.06", "shininess": "0.10"}),
+        ("mat_shed_roof", {"rgba": "0.22 0.24 0.23 1", "specular": "0.14", "shininess": "0.20"}),
+        ("mat_glass", {"rgba": "0.18 0.31 0.41 0.92", "specular": "0.70", "shininess": "0.8", "reflectance": "0.25"}),
+        ("mat_pier_wood", {"rgba": "0.52 0.38 0.24 1", "specular": "0.08", "shininess": "0.12"}),
+        ("mat_metal", {"rgba": "0.54 0.57 0.60 1", "specular": "0.55", "shininess": "0.65"}),
+        ("mat_bin_pad", {"rgba": "0.48 0.49 0.50 1", "specular": "0.04", "shininess": "0.08"}),
+        ("mat_bin_recycling", {"rgba": "0.10 0.44 0.84 1", "specular": "0.25", "shininess": "0.35"}),
+        ("mat_bin_recycling_lid", {"rgba": "0.24 0.60 0.94 1", "specular": "0.30", "shininess": "0.40"}),
+        ("mat_bin_nonrecycling", {"rgba": "0.18 0.19 0.21 1", "specular": "0.20", "shininess": "0.30"}),
+        ("mat_bin_nonrecycling_lid", {"rgba": "0.30 0.32 0.35 1", "specular": "0.25", "shininess": "0.35"}),
+        ("mat_bin_hazardous", {"rgba": "0.84 0.15 0.13 1", "specular": "0.30", "shininess": "0.40"}),
+        ("mat_bin_hazardous_accent", {"rgba": "0.95 0.78 0.06 1", "specular": "0.30", "shininess": "0.40"}),
     ]
     for mat_name, mat_attrs in materials:
         ET.SubElement(asset, "material", {"name": mat_name, **mat_attrs})
 
-    # Register 3D litter OBJ meshes and matching PNG textures from assets/litter/
+    # Register Google Scanned Objects litter meshes & textures
     for item in LITTER_CATALOG:
-        stem = item["stem"]
-        sc = item["scale"]
-        ET.SubElement(
-            asset,
-            "texture",
-            {"name": f"tex_litter_{stem}", "type": "2d", "file": item["tex"]},
-        )
-        ET.SubElement(
-            asset,
-            "material",
-            {
-                "name": f"mat_litter_{stem}",
-                "texture": f"tex_litter_{stem}",
-                "specular": "0.25",
-                "shininess": "0.35",
-            },
-        )
-        ET.SubElement(
-            asset,
-            "mesh",
-            {
-                "name": f"mesh_litter_{stem}",
-                "file": item["obj"],
-                "scale": f"{sc:.3f} {sc:.3f} {sc:.3f}",
-            },
-        )
+        stem, sc = item["stem"], item["scale"]
+        ET.SubElement(asset, "texture", {"name": f"tex_litter_{stem}", "type": "2d", "file": item["tex"]})
+        ET.SubElement(asset, "material", {"name": f"mat_litter_{stem}", "texture": f"tex_litter_{stem}", "specular": "0.20", "shininess": "0.30"})
+        ET.SubElement(asset, "mesh", {"name": f"mesh_litter_{stem}", "file": item["obj"], "scale": f"{sc:.3f} {sc:.3f} {sc:.3f}"})
 
-    # Add inline triangulated meshes for lake, islands, plazas, playgrounds, and south woodland pad
+    # Flat reflective lake water surface mesh at exact `LAKE_WATER_Z = 0.0`
     lake_mesh_names: List[str] = []
     for idx, poly in enumerate(lake_outers):
-        mdata = make_prism_mesh_data(poly, z_bottom=0.002, z_top=0.015)
+        mdata = make_prism_mesh_data(poly, z_bottom=LAKE_WATER_Z - 0.25, z_top=LAKE_WATER_Z)
         if mdata:
             mname = f"lake_mesh_{idx}"
             ET.SubElement(asset, "mesh", {"name": mname, "vertex": mdata[0], "face": mdata[1]})
             lake_mesh_names.append(mname)
-
-    island_mesh_names: List[str] = []
-    for idx, poly in enumerate(lake_islands):
-        mdata = make_prism_mesh_data(poly, z_bottom=0.0, z_top=0.22)
-        if mdata:
-            mname = f"island_mesh_{idx}"
-            ET.SubElement(asset, "mesh", {"name": mname, "vertex": mdata[0], "face": mdata[1]})
-            island_mesh_names.append(mname)
-
-    plaza_mesh_names: List[str] = []
-    for idx, (wid, poly) in enumerate(plaza_polys):
-        mdata = make_prism_mesh_data(poly, z_bottom=0.002, z_top=0.020)
-        if mdata:
-            mname = f"plaza_mesh_{idx}"
-            ET.SubElement(asset, "mesh", {"name": mname, "vertex": mdata[0], "face": mdata[1]})
-            plaza_mesh_names.append(mname)
-
-    playground_mesh_names: List[str] = []
-    for idx, (wid, poly) in enumerate(playgrounds):
-        mdata = make_prism_mesh_data(poly, z_bottom=0.002, z_top=0.020)
-        if mdata:
-            mname = f"playground_mesh_{idx}"
-            ET.SubElement(asset, "mesh", {"name": mname, "vertex": mdata[0], "face": mdata[1]})
-            playground_mesh_names.append(mname)
 
     # -----------------------------------------------------------------------
     # Worldbody
     # -----------------------------------------------------------------------
     world = ET.SubElement(mjcf, "worldbody")
 
-    # Directional sunlight + soft sky fill light
+    # Balanced soft daylight (matte terrain won't wash out or glare)
     ET.SubElement(
         world,
         "light",
@@ -1340,11 +1928,11 @@ def build_park(
             "name": "sun_main",
             "directional": "true",
             "castshadow": "true",
-            "pos": "42 -48 72",
-            "dir": "-0.45 0.50 -0.74",
-            "diffuse": "0.95 0.92 0.84",
-            "specular": "0.35 0.34 0.30",
-            "ambient": "0.24 0.26 0.28",
+            "pos": "300 -350 480",
+            "dir": "-0.42 0.46 -0.78",
+            "diffuse": "0.76 0.74 0.69",
+            "specular": "0.18 0.18 0.16",
+            "ambient": "0.22 0.24 0.25",
         },
     )
     ET.SubElement(
@@ -1354,403 +1942,380 @@ def build_park(
             "name": "sky_fill",
             "directional": "true",
             "castshadow": "false",
-            "pos": "-30 35 60",
+            "pos": "-260 280 400",
             "dir": "0.30 -0.35 -0.89",
-            "diffuse": "0.24 0.28 0.35",
+            "diffuse": "0.20 0.24 0.30",
             "specular": "0.0 0.0 0.0",
             "ambient": "0.08 0.09 0.11",
         },
     )
 
-    # Default overview camera angled across the park + helpful secondary views
-    overview_pos = (45.0, -52.0, 33.0)
-    overview_target = (-3.0, -1.0, 0.5)
+    # Wide full-park overview & bird's-eye cameras
+    overview_pos = (420.0, -560.0, 320.0)
+    overview_target = (0.0, -40.0, mid_z)
     ET.SubElement(
         world,
         "camera",
         {
             "name": "overview",
             "mode": "fixed",
-            "pos": f"{overview_pos[0]:.2f} {overview_pos[1]:.2f} {overview_pos[2]:.2f}",
+            "pos": f"{overview_pos[0]:.1f} {overview_pos[1]:.1f} {overview_pos[2]:.1f}",
             "xyaxes": lookat_xyaxes(overview_pos, overview_target),
-            "fovy": "48",
+            "fovy": "50",
         },
     )
-    top_pos = (0.0, -1.0, 106.0)
     ET.SubElement(
         world,
         "camera",
         {
             "name": "top_down",
             "mode": "fixed",
-            "pos": f"{top_pos[0]:.2f} {top_pos[1]:.2f} {top_pos[2]:.2f}",
+            "pos": f"0.0 0.0 {max_span * 1.15:.1f}",
             "xyaxes": "1 0 0 0 1 0",
             "fovy": "50",
         },
     )
-    bins_pos = (8.8, -1.5, 3.2)
-    bins_target = (2.2, 3.4, 0.8)
-    ET.SubElement(
-        world,
-        "camera",
-        {
-            "name": "lakeside_bins",
-            "mode": "fixed",
-            "pos": f"{bins_pos[0]:.2f} {bins_pos[1]:.2f} {bins_pos[2]:.2f}",
-            "xyaxes": lookat_xyaxes(bins_pos, bins_target),
-            "fovy": "48",
-        },
-    )
-    cafe_cam_pos = (13.5, -14.5, 6.2)
-    cafe_cam_target = (24.5, -7.2, 1.3)
-    ET.SubElement(
-        world,
-        "camera",
-        {
-            "name": "cafe_plaza",
-            "mode": "fixed",
-            "pos": f"{cafe_cam_pos[0]:.2f} {cafe_cam_pos[1]:.2f} {cafe_cam_pos[2]:.2f}",
-            "xyaxes": lookat_xyaxes(cafe_cam_pos, cafe_cam_target),
-            "fovy": "48",
-        },
-    )
 
-    # Flat Z-up grass ground plane (full collision for Boston Dynamics Spot)
+    # Full-scale 3D Terrain <hfield> with matte procedural satellite texture
     add_geom(
         world,
-        name="ground_grass",
-        type="plane",
-        pos="0 0 0",
-        size="120 120 0.1",
-        material="mat_grass",
+        name="ground_terrain",
+        type="hfield",
+        hfield="park_hfield",
+        pos=f"0 0 {terrain.z_min:.5f}",
+        material="mat_terrain",
         friction="0.9 0.005 0.0001",
     )
 
-    # Subtle low park boundary kerb framing the 90m x 90m cropped park area
-    border_group = ET.SubElement(world, "body", {"name": "park_perimeter"})
-    for bname, pos, sz in (
-        ("border_n", f"0 {half:.3f} 0.04", f"{half:.3f} 0.12 0.04"),
-        ("border_s", f"0 {-half:.3f} 0.04", f"{half:.3f} 0.12 0.04"),
-        ("border_e", f"{half:.3f} 0 0.04", f"0.12 {half:.3f} 0.04"),
-        ("border_w", f"{-half:.3f} 0 0.04", f"0.12 {half:.3f} 0.04"),
-    ):
-        add_geom(border_group, name=bname, type="box", pos=pos, size=sz, material="mat_wood_trunk", contype="0", conaffinity="0")
-
-    # Lake water body & raised wooded island
+    # Flat lake water surface
     water_body = ET.SubElement(world, "body", {"name": "highams_park_lake"})
     for mname in lake_mesh_names:
-        add_geom(
-            water_body,
-            name=f"geom_{mname}",
-            type="mesh",
-            mesh=mname,
-            material="mat_water",
-            contype="0",
-            conaffinity="0",
-        )
-    for mname in island_mesh_names:
-        add_geom(
-            water_body,
-            name=f"geom_{mname}",
-            type="mesh",
-            mesh=mname,
-            material="mat_island_grass",
-        )
-    for idx, (a, b) in enumerate(streams):
-        dx, dy = b[0] - a[0], b[1] - a[1]
-        length = math.hypot(dx, dy)
-        if length < 0.15:
-            continue
-        mx, my = 0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])
-        yaw = math.atan2(dy, dx)
-        add_geom(
-            water_body,
-            name=f"river_ching_{idx}",
-            type="box",
-            pos=f"{mx:.3f} {my:.3f} 0.008",
-            size=f"{length * 0.5:.3f} 0.65 0.006",
-            quat=yaw_to_quat(yaw),
-            material="mat_water",
-            contype="0",
-            conaffinity="0",
-        )
+        add_geom(water_body, name=f"geom_{mname}", type="mesh", mesh=mname, material="mat_water", contype="0", conaffinity="0")
 
-    # Footpaths, pedestrian plazas, and footbridges
-    paths_body = ET.SubElement(world, "body", {"name": "footpaths"})
-    for mname in plaza_mesh_names:
-        add_geom(
-            paths_body,
-            name=f"geom_{mname}",
-            type="mesh",
-            mesh=mname,
-            material="mat_plaza",
-            contype="0",
-            conaffinity="0",
-        )
-
-    # Slight Z stagger across ways avoids any OpenGL Z-fighting at footpath intersections
-    way_z_map: Dict[str, float] = {}
-    z_step_idx = 0
-    seen_joints: List[Tuple[float, float, str]] = []
-    for idx, (wid, (a, b), mat, width) in enumerate(footpath_segments):
-        if wid not in way_z_map:
-            way_z_map[wid] = 0.011 + (z_step_idx % 12) * 0.0005
-            z_step_idx += 1
-        z_top = way_z_map[wid]
-        dx, dy = b[0] - a[0], b[1] - a[1]
-        length = math.hypot(dx, dy)
-        mx, my = 0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])
-        yaw = math.atan2(dy, dx)
-        add_geom(
-            paths_body,
-            name=f"path_{idx}",
-            type="box",
-            pos=f"{mx:.3f} {my:.3f} {z_top * 0.5:.4f}",
-            size=f"{length * 0.5:.3f} {width * 0.5:.3f} {z_top * 0.5:.4f}",
-            quat=yaw_to_quat(yaw),
-            material=mat,
-            contype="0",
-            conaffinity="0",
-        )
-        # Smooth circular vertex caps at path joints (slightly below box top to prevent Z-fighting)
-        for pt in (a, b):
-            if not any(math.hypot(pt[0] - jx, pt[1] - jy) < 0.25 for jx, jy, _ in seen_joints):
-                seen_joints.append((pt[0], pt[1], mat))
-                jz = max(0.004, z_top - 0.0006)
-                add_geom(
-                    paths_body,
-                    name=f"path_joint_{len(seen_joints)}",
-                    type="cylinder",
-                    pos=f"{pt[0]:.3f} {pt[1]:.3f} {jz * 0.5:.4f}",
-                    size=f"{width * 0.5:.3f} {jz * 0.5:.4f}",
-                    material=mat,
-                    contype="0",
-                    conaffinity="0",
-                )
-
-    # Raised wooden footbridge(s)
+    # Raised wooden footbridges
+    paths_body = ET.SubElement(world, "body", {"name": "footbridges"})
     for idx, (wid, (a, b)) in enumerate(bridges):
         dx, dy = b[0] - a[0], b[1] - a[1]
-        length = max(math.hypot(dx, dy), 2.4)
+        length = max(math.hypot(dx, dy), 3.0)
         mx, my = 0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])
+        zb = max(terrain.get_height(mx, my), LAKE_WATER_Z + 0.15)
         yaw = math.atan2(dy, dx)
-        b_body = ET.SubElement(paths_body, "body", {"name": f"footbridge_{idx}", "pos": f"{mx:.3f} {my:.3f} 0", "quat": yaw_to_quat(yaw)})
-        add_geom(b_body, name=f"bridge_deck_{idx}", type="box", pos="0 0 0.14", size=f"{length * 0.5:.3f} 1.05 0.05", material="mat_pier_wood")
-        for side_y in (-1.0, 1.0):
-            add_geom(b_body, type="box", pos=f"0 {side_y:.2f} 0.78", size=f"{length * 0.5:.3f} 0.04 0.04", material="mat_wood_trunk")
+        b_body = ET.SubElement(paths_body, "body", {"name": f"footbridge_{idx}", "pos": f"{mx:.3f} {my:.3f} {zb:.3f}", "quat": yaw_to_quat(yaw)})
+        add_geom(b_body, name=f"bridge_deck_{idx}", type="box", pos="0 0 0.18", size=f"{length * 0.5:.3f} 1.35 0.07", material="mat_pier_wood")
+        for side_y in (-1.30, 1.30):
+            add_geom(b_body, type="box", pos=f"0 {side_y:.2f} 0.92", size=f"{length * 0.5:.3f} 0.05 0.05", material="mat_fence_wood")
             for px in (-length * 0.45, 0.0, length * 0.45):
-                add_geom(b_body, type="cylinder", pos=f"{px:.3f} {side_y:.2f} 0.44", size="0.045 0.44", material="mat_wood_trunk")
+                add_geom(b_body, type="cylinder", pos=f"{px:.3f} {side_y:.2f} 0.30", size="0.06 0.72", material="mat_fence_post")
 
-    # Collect structured metadata for fleet/AI navigation & planning exports
+    # Structured obstacle & park boundary metadata
+    lake_circles = build_lake_exclusion_circles(lake_outers, spacing=12.0)
     obstacles_data: Dict[str, Any] = {
-        "world_bounds": {"xmin": -half, "xmax": half, "ymin": -half, "ymax": half},
+        "world_bounds": {"xmin": xmin, "xmax": xmax, "ymin": ymin, "ymax": ymax},
+        "terrain": {
+            "heightfield_npy": hfield_npy_path.name,
+            "heightfield_json": hfield_json_path.name,
+            "ground_texture": ground_tex_path.name,
+            "z_min": round(terrain.z_min, 4),
+            "z_max": round(terrain.z_max, 4),
+            "z_lake": round(terrain.z_lake, 4),
+            "source": terrain.source,
+        },
+        "park_boundary_polygons": [
+            {"id": f"park_zone_{idx}", "polygon": [[round(x, 2), round(y, 2)] for x, y in poly]}
+            for idx, poly in enumerate(park_union_polys)
+        ],
         "lake_polygons": [
             {
                 "id": f"lake_{idx}",
                 "type": "water",
-                "recommended_buffer_m": 1.5,
-                "polygon": [[round(x, 3), round(y, 3)] for x, y in poly],
+                "recommended_buffer_m": 1.8,
+                "polygon": [[round(x, 2), round(y, 2)] for x, y in poly],
             }
             for idx, poly in enumerate(lake_outers)
         ],
+        "lake_circles": lake_circles,
         "stream_segments": [
             {
                 "id": f"river_ching_{idx}",
                 "type": "water",
-                "p0": [round(a[0], 3), round(a[1], 3)],
-                "p1": [round(b[0], 3), round(b[1], 3)],
-                "half_width": 0.65,
+                "p0": [round(a[0], 2), round(a[1], 2)],
+                "p1": [round(b[0], 2), round(b[1], 2)],
+                "half_width": 0.9,
             }
             for idx, (a, b) in enumerate(streams)
-            if math.hypot(b[0] - a[0], b[1] - a[1]) >= 0.15
+            if math.hypot(b[0] - a[0], b[1] - a[1]) >= 0.4
         ],
         "polygons": [],
         "boxes": [],
         "circles": [],
     }
-    bins_metadata: List[Dict[str, Any]] = []
 
-    # Park buildings & features (Humphry's Cafe, Boat Center & sheds, Pier, Playgrounds, Fence, Bike racks)
+    # -----------------------------------------------------------------------
+    # Park Buildings & Features (Humphry's Cafe, Boat Center, Pier, Playgrounds, Bike Racks)
+    # -----------------------------------------------------------------------
     buildings_body = ET.SubElement(world, "body", {"name": "park_buildings_and_features"})
     plaza_center: Optional[Point2D] = None
     if plaza_polys:
         p0 = plaza_polys[0][1]
         plaza_center = (sum(p[0] for p in p0) / len(p0), sum(p[1] for p in p0) / len(p0))
-        # Outdoor seating patio tables on Humphry's Cafe pedestrian plaza
-        t0_x, t0_y = plaza_center[0] - 1.1, plaza_center[1] + 0.5
-        t1_x, t1_y = plaza_center[0] + 1.1, plaza_center[1] + 0.9
-        add_cafe_table(buildings_body, "cafe_table_0", t0_x, t0_y)
-        add_cafe_table(buildings_body, "cafe_table_1", t1_x, t1_y)
-        obstacles_data["circles"].append({"id": "cafe_table_0", "type": "cafe_table", "x": round(t0_x, 3), "y": round(t0_y, 3), "radius": 0.95})
-        obstacles_data["circles"].append({"id": "cafe_table_1", "type": "cafe_table", "x": round(t1_x, 3), "y": round(t1_y, 3), "radius": 0.95})
+        for ti, (ox, oy) in enumerate(((-2.4, 1.0), (2.4, 1.2), (0.0, 3.2))):
+            tx, ty = plaza_center[0] + ox, plaza_center[1] + oy
+            add_cafe_table(buildings_body, f"cafe_table_{ti}", tx, ty, terrain.get_height(tx, ty))
+            obstacles_data["circles"].append({"id": f"cafe_table_{ti}", "type": "cafe_table", "x": round(tx, 2), "y": round(ty, 2), "radius": 1.15})
+
+    cafe_xy: Point2D = (0.0, -300.0)
     for idx, (wid, poly) in enumerate(cafe_buildings):
-        add_cafe_building(buildings_body, f"humphrys_cafe_{idx}", poly, face_target=plaza_center)
+        add_cafe_building(buildings_body, f"humphrys_cafe_{idx}", poly, terrain, face_target=plaza_center)
         cx, cy, w, d, yaw = polygon_obb(poly)
-        corners = obb_corners(cx, cy, max(w, 4.0) + 0.4, max(d, 4.4) + 0.4, yaw)
-        obstacles_data["polygons"].append({"id": f"humphrys_cafe_{idx}", "type": "building", "polygon": [[round(x, 3), round(y, 3)] for x, y in corners]})
+        cafe_xy = (cx, cy)
+        corners = obb_corners(cx, cy, max(w, 6.0) + 0.6, max(d, 6.0) + 0.6, yaw)
+        obstacles_data["polygons"].append({"id": f"humphrys_cafe_{idx}", "type": "building", "polygon": [[round(x, 2), round(y, 2)] for x, y in corners]})
+
     for idx, (wid, poly) in enumerate(shed_buildings):
-        add_shed_building(buildings_body, f"boathouse_shed_{idx}", poly)
+        add_shed_building(buildings_body, f"boathouse_shed_{idx}", poly, terrain)
         cx, cy, w, d, yaw = polygon_obb(poly)
-        corners = obb_corners(cx, cy, max(w, 2.2) + 0.3, max(d, 2.2) + 0.3, yaw)
-        obstacles_data["polygons"].append({"id": f"boathouse_shed_{idx}", "type": "building", "polygon": [[round(x, 3), round(y, 3)] for x, y in corners]})
+        corners = obb_corners(cx, cy, max(w, 3.5) + 0.5, max(d, 3.5) + 0.5, yaw)
+        obstacles_data["polygons"].append({"id": f"boathouse_shed_{idx}", "type": "building", "polygon": [[round(x, 2), round(y, 2)] for x, y in corners]})
+
+    pier_xy: Point2D = (-100.0, -250.0)
     for idx, (wid, poly) in enumerate(piers):
-        add_pier(buildings_body, f"lakeside_pier_{idx}", poly)
+        add_pier(buildings_body, f"lakeside_pier_{idx}", poly, z_water=LAKE_WATER_Z)
         cx, cy, w, d, yaw = polygon_obb(poly)
-        corners = obb_corners(cx, cy, max(w, 1.5), max(d, 2.2), yaw)
-        obstacles_data["polygons"].append({"id": f"lakeside_pier_{idx}", "type": "pier", "polygon": [[round(x, 3), round(y, 3)] for x, y in corners]})
+        pier_xy = (cx, cy)
+        corners = obb_corners(cx, cy, max(w, 2.5), max(d, 3.5), yaw)
+        obstacles_data["polygons"].append({"id": f"lakeside_pier_{idx}", "type": "pier", "polygon": [[round(x, 2), round(y, 2)] for x, y in corners]})
 
-    for idx, mname in enumerate(playground_mesh_names):
-        add_geom(
-            buildings_body,
-            name=f"geom_{mname}",
-            type="mesh",
-            mesh=mname,
-            material="mat_playground",
-            contype="0",
-            conaffinity="0",
-        )
-        add_playground_equipment(buildings_body, f"playground_equip_{idx}", playgrounds[idx][1])
+    for idx, (wid, poly) in enumerate(playgrounds):
+        add_playground_equipment(buildings_body, f"playground_equip_{idx}", poly, terrain)
         obstacles_data["polygons"].append(
-            {
-                "id": f"playground_{idx}",
-                "type": "playground",
-                "polygon": [[round(x, 3), round(y, 3)] for x, y in playgrounds[idx][1]],
-            }
+            {"id": f"playground_{idx}", "type": "playground", "polygon": [[round(x, 2), round(y, 2)] for x, y in poly]}
         )
 
-    # Lakeside fence from OSM barrier=fence
-    for idx, (a, b) in enumerate(fences):
-        dx, dy = b[0] - a[0], b[1] - a[1]
-        length = math.hypot(dx, dy)
-        if length < 0.3:
-            continue
-        mx, my = 0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])
-        yaw = math.atan2(dy, dx)
-        f_body = ET.SubElement(buildings_body, "body", {"name": f"fence_{idx}", "pos": f"{mx:.3f} {my:.3f} 0", "quat": yaw_to_quat(yaw)})
-        add_geom(f_body, type="box", pos="0 0 0.85", size=f"{length * 0.5:.3f} 0.03 0.04", material="mat_wood_trunk")
-        add_geom(f_body, type="box", pos="0 0 0.45", size=f"{length * 0.5:.3f} 0.03 0.04", material="mat_wood_trunk")
-        n_posts = max(2, int(length / 2.2) + 1)
-        for k in range(n_posts):
-            px = -length * 0.5 + (k / (n_posts - 1)) * length
-            add_geom(f_body, type="box", pos=f"{px:.3f} 0 0.52", size="0.045 0.045 0.52", material="mat_wood_trunk")
-        obstacles_data["boxes"].append(
-            {"id": f"fence_{idx}", "type": "fence", "x": round(mx, 3), "y": round(my, 3), "half_x": round(length * 0.5, 3), "half_y": 0.15, "yaw": round(yaw, 4)}
-        )
-
-    # OSM bicycle parking stands
     for idx, (nid, (bx, by)) in enumerate(osm_bike_racks):
         _, _, tan = nearest_point_on_segments((bx, by), all_path_segs_only)
         yaw = math.atan2(tan[1], tan[0])
-        add_bike_rack(buildings_body, f"bike_rack_{idx}", bx, by, yaw, stands=3)
-        obstacles_data["boxes"].append(
-            {"id": f"bike_rack_{idx}", "type": "bike_rack", "x": round(bx, 3), "y": round(by, 3), "half_x": 0.85, "half_y": 0.42, "yaw": round(yaw, 4)}
-        )
+        add_bike_rack(buildings_body, f"bike_rack_{idx}", bx, by, terrain.get_height(bx, by), yaw, stands=4)
+        obstacles_data["boxes"].append({"id": f"bike_rack_{idx}", "type": "bike_rack", "x": round(bx, 2), "y": round(by, 2), "half_x": 1.3, "half_y": 0.48, "yaw": round(yaw, 4)})
 
     # -----------------------------------------------------------------------
-    # 15 Colour-Coded Waste Sorting Bins (5 three-bin sorting hubs across the park)
-    # Categories: recycling (blue), nonrecycling (charcoal), hazardous/batteries (red+yellow)
+    # 3D Park Fences (OSM barrier=fence + Playground Enclosures + Park Perimeter)
+    # -----------------------------------------------------------------------
+    fences_body = ET.SubElement(world, "body", {"name": "park_fences"})
+    fence_counter = 0
+
+    def emit_subdivided_fence(a: Point2D, b: Point2D, panel_len: float = 12.0, check_path_gap: bool = True, height: float = 1.15) -> None:
+        nonlocal fence_counter
+        total_len = math.hypot(b[0] - a[0], b[1] - a[1])
+        if total_len < 0.8:
+            return
+        n_panels = max(1, int(math.ceil(total_len / panel_len)))
+        for k in range(n_panels):
+            t0 = k / n_panels
+            t1 = (k + 1) / n_panels
+            p0 = (a[0] + t0 * (b[0] - a[0]), a[1] + t0 * (b[1] - a[1]))
+            p1 = (a[0] + t1 * (b[0] - a[0]), a[1] + t1 * (b[1] - a[1]))
+            mid = (0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]))
+            if check_path_gap:
+                d_path, _, _ = nearest_point_on_segments(mid, all_path_segs_only)
+                if d_path < 3.2:
+                    continue
+            if any(point_in_polygon(mid, lp) for lp in lake_outers):
+                continue
+            obs = add_fence_segment(fences_body, f"fence_{fence_counter}", p0, p1, terrain, height=height)
+            if obs is not None:
+                obstacles_data["boxes"].append(obs)
+                fence_counter += 1
+
+    # 1. Explicit OSM barrier=fence ways
+    for a, b in osm_fences:
+        emit_subdivided_fence(a, b, panel_len=10.0, check_path_gap=False, height=1.15)
+
+    # 2. Playground enclosure fences (leaving an entrance opening on the footpath side)
+    for _, poly in playgrounds:
+        if abs(signed_area(poly)) < 80.0:
+            continue  # Skip narrow linear trim-trail strips
+        n_v = len(poly)
+        # Find edge closest to footpath to leave an open pedestrian entrance
+        best_ei = 0
+        best_d = 1e9
+        for i in range(n_v):
+            a, b = poly[i], poly[(i + 1) % n_v]
+            mid = (0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]))
+            d_p, _, _ = nearest_point_on_segments(mid, all_path_segs_only)
+            if d_p < best_d:
+                best_d, best_ei = d_p, i
+        for i in range(n_v):
+            a, b = poly[i], poly[(i + 1) % n_v]
+            if i == best_ei:
+                # Leave a clean 3.5m gate opening in the middle of the footpath-facing side
+                L = math.hypot(b[0] - a[0], b[1] - a[1])
+                if L > 6.0:
+                    gap_frac = 1.75 / L
+                    p_left = (a[0] + (0.5 - gap_frac) * (b[0] - a[0]), a[1] + (0.5 - gap_frac) * (b[1] - a[1]))
+                    p_right = (a[0] + (0.5 + gap_frac) * (b[0] - a[0]), a[1] + (0.5 + gap_frac) * (b[1] - a[1]))
+                    emit_subdivided_fence(a, p_left, panel_len=8.0, check_path_gap=False, height=1.05)
+                    emit_subdivided_fence(p_right, b, panel_len=8.0, check_path_gap=False, height=1.05)
+                continue
+            emit_subdivided_fence(a, b, panel_len=8.0, check_path_gap=False, height=1.05)
+
+    # 3. Park perimeter fence along external edges bordering roads or residential areas
+    #    (automatically skips internal meadow-to-woodland seams and footpath entrances!)
+    perimeter_source_polys = list(park_meadow_polys[:1]) + [outer for outer, _ in park_woodland_regions]
+    for poly in perimeter_source_polys:
+        pts_ccw = clean_polygon(poly)
+        if len(pts_ccw) < 3:
+            continue
+        if signed_area(pts_ccw) < 0:
+            pts_ccw = list(reversed(pts_ccw))
+        n_v = len(pts_ccw)
+        for i in range(n_v):
+            a, b = pts_ccw[i], pts_ccw[(i + 1) % n_v]
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            L = math.hypot(dx, dy)
+            if L < 2.0:
+                continue
+            # Outward normal for CCW polygon is (+dy/L, -dx/L)
+            nx_out, ny_out = dy / L, -dx / L
+            # Subdivide long perimeter edges so partially internal edges only fence external portions
+            n_sub = max(1, int(math.ceil(L / 18.0)))
+            for k in range(n_sub):
+                t0, t1 = k / n_sub, (k + 1) / n_sub
+                p0 = (a[0] + t0 * dx, a[1] + t0 * dy)
+                p1 = (a[0] + t1 * dx, a[1] + t1 * dy)
+                mid = (0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]))
+                probe_out = (mid[0] + nx_out * 9.0, mid[1] + ny_out * 9.0)
+                if not park_lookup.contains(probe_out[0], probe_out[1]):
+                    emit_subdivided_fence(p0, p1, panel_len=16.0, check_path_gap=True, height=1.20)
+
+    # -----------------------------------------------------------------------
+    # 15 Colour-Coded Waste Sorting Bins (5 Hubs x 3 Categories Along Footpaths)
     # -----------------------------------------------------------------------
     bins_body = ET.SubElement(world, "body", {"name": "waste_sorting_bins"})
+    bins_metadata: List[Dict[str, Any]] = []
     placed_bin_positions: List[Point2D] = []
 
-    # 5 well-distributed hubs alongside footpaths covering every sector of the park:
-    #   1. Central Lakeside / Pier Promenade (near origin)
-    #   2. Humphry's Cafe & Seating Plaza (southeast)
-    #   3. Upper Walkway / Playground Approach (northeast)
-    #   4. South Lakeside Promenade / Footbridge Approach (south)
-    #   5. West Lakeside Woodland Trail (northwest)
+    # Compute meadow & lake landmark anchor hints dynamically from actual full-scale coordinates
+    meadow_pts = [p for poly in park_meadow_polys[:1] for p in poly]
+    mx_min, mx_max = min(p[0] for p in meadow_pts), max(p[0] for p in meadow_pts)
+    my_min, my_max = min(p[1] for p in meadow_pts), max(p[1] for p in meadow_pts)
+    m_cx, m_cy = 0.5 * (mx_min + mx_max), 0.5 * (my_min + my_max)
+
+    lake_pts = [p for poly in lake_outers for p in poly]
+    lx_max = max(p[0] for p in lake_pts)
+    ly_min, ly_max = min(p[1] for p in lake_pts), max(p[1] for p in lake_pts)
+
     station_specs = [
-        ("station1_lakeside", (3.6, 3.6)),
-        ("station2_cafe", (19.6, -5.0)),
-        ("station3_playground", (29.5, 25.0)),
-        ("station4_south_lake", (-6.5, -31.0)),
-        ("station5_west_lake", (-38.0, 18.0)),
+        ("station1_lakeside", (pier_xy[0] + 18.0, pier_xy[1] + 25.0)),             # East lakeside promenade near pier
+        ("station2_cafe", (cafe_xy[0] + 14.0, cafe_xy[1] + 28.0)),                 # Humphry's Cafe & south meadow walk
+        ("station3_playground", (m_cx - 45.0, m_cy - 55.0)),                       # Central meadow / playground junction
+        ("station4_east_meadow", (mx_max - 75.0, m_cy + 10.0)),                    # Upper curving eastern meadow footpath
+        ("station5_north_meadow", (m_cx - 25.0, my_max - 55.0)),                   # North meadow / northern lake approach
     ]
     bin_categories = ("recycling", "nonrecycling", "hazardous")
+    station1_pos: Point2D = (pier_xy[0] + 18.0, pier_xy[1] + 25.0)
 
-    for st_name, anchor_hint in station_specs:
-        # Snap neatly alongside the nearest footpath, offset 1.85m off the centerline
+    for st_idx, (st_name, anchor_hint) in enumerate(station_specs):
         _, closest_pt, tan = nearest_point_on_segments(anchor_hint, all_path_segs_only)
         tx, ty = tan
-        # Choose normal pointing toward anchor_hint (so station sits off the path on the desired side)
         nx, ny = -ty, tx
         if (anchor_hint[0] - closest_pt[0]) * nx + (anchor_hint[1] - closest_pt[1]) * ny < 0:
             nx, ny = -nx, -ny
             tx, ty = -tx, -ty
-        st_x = closest_pt[0] + nx * 1.95
-        st_y = closest_pt[1] + ny * 1.95
-        # Bins face back toward the footpath (-normal direction -> local +Y of bin)
-        bin_yaw = math.atan2(-ny, -nx) - math.pi * 0.5
 
-        # Concrete mounting pad beneath the 3-bin sorting station
+        st_x = closest_pt[0] + nx * 2.6
+        st_y = closest_pt[1] + ny * 2.6
+        if (
+            not park_lookup.contains(st_x, st_y)
+            or any(point_in_polygon((st_x, st_y), lp) or point_to_polygon_edge_dist((st_x, st_y), lp) < 2.5 for lp in lake_outers)
+        ):
+            nx, ny = -nx, -ny
+            tx, ty = -tx, -ty
+            st_x = closest_pt[0] + nx * 2.6
+            st_y = closest_pt[1] + ny * 2.6
+
+        if st_idx == 0:
+            station1_pos = (st_x, st_y)
+        st_z = terrain.get_height(st_x, st_y)
+        bin_yaw = math.atan2(-ny, -nx) - math.pi * 0.5
         pad_yaw = math.atan2(ty, tx)
+
         add_geom(
             bins_body,
             name=f"{st_name}_pad",
             type="box",
-            pos=f"{st_x:.3f} {st_y:.3f} 0.010",
-            size="1.35 0.52 0.010",
+            pos=f"{st_x:.3f} {st_y:.3f} {st_z - 0.08:.3f}",
+            size="1.40 0.55 0.12",
             quat=yaw_to_quat(pad_yaw),
             material="mat_bin_pad",
             contype="0",
             conaffinity="0",
         )
         obstacles_data["boxes"].append(
-            {"id": f"{st_name}_hub", "type": "bin_hub", "x": round(st_x, 3), "y": round(st_y, 3), "half_x": 1.35, "half_y": 0.42, "yaw": round(pad_yaw, 4)}
+            {"id": f"{st_name}_hub", "type": "bin_hub", "x": round(st_x, 2), "y": round(st_y, 2), "half_x": 1.40, "half_y": 0.45, "yaw": round(pad_yaw, 4)}
         )
 
-        # Place 3 colour-coded bins side-by-side spaced 0.80m apart along the path tangent
         for b_idx, cat in enumerate(bin_categories):
-            lateral = (b_idx - 1) * 0.80
+            lateral = (b_idx - 1) * 0.82
             bx = st_x + tx * lateral
             by = st_y + ty * lateral
+            bz = terrain.get_height(bx, by)
             bin_id = f"bin_{st_name}_{cat}"
-            add_waste_bin(bins_body, bin_id, cat, bx, by, bin_yaw)
+            add_waste_bin(bins_body, bin_id, cat, bx, by, bz, bin_yaw)
             placed_bin_positions.append((bx, by))
-            # Front approach point (~1.45m in front of bin, right on the footpath)
-            app_x = bx - nx * 1.45
-            app_y = by - ny * 1.45
+            app_x = bx - nx * 1.80
+            app_y = by - ny * 1.80
             bins_metadata.append(
                 {
                     "id": bin_id,
                     "hub": st_name,
                     "category": BIN_CATEGORY_MAP[cat],
-                    "x": round(bx, 3),
-                    "y": round(by, 3),
-                    "approach_x": round(app_x, 3),
-                    "approach_y": round(app_y, 3),
+                    "x": round(bx, 2),
+                    "y": round(by, 2),
+                    "z": round(bz, 3),
+                    "approach_x": round(app_x, 2),
+                    "approach_y": round(app_y, 2),
                     "drop_site": f"{bin_id}_drop_site",
                 }
             )
 
+    # Feature cameras snapped to full-scale landmarks
+    s1_z = terrain.get_height(station1_pos[0], station1_pos[1])
+    bcam_pos = (station1_pos[0] + 10.0, station1_pos[1] + 9.0, s1_z + 5.0)
+    bcam_tgt = (station1_pos[0], station1_pos[1], s1_z + 0.8)
+    ET.SubElement(world, "camera", {"name": "lakeside_bins", "mode": "fixed", "pos": f"{bcam_pos[0]:.1f} {bcam_pos[1]:.1f} {bcam_pos[2]:.1f}", "xyaxes": lookat_xyaxes(bcam_pos, bcam_tgt), "fovy": "48"})
+
+    cafe_z = terrain.get_height(cafe_xy[0], cafe_xy[1])
+    ccam_pos = (cafe_xy[0] - 20.0, cafe_xy[1] + 22.0, cafe_z + 11.0)
+    ccam_tgt = (cafe_xy[0], cafe_xy[1], cafe_z + 2.0)
+    ET.SubElement(world, "camera", {"name": "cafe_plaza", "mode": "fixed", "pos": f"{ccam_pos[0]:.1f} {ccam_pos[1]:.1f} {ccam_pos[2]:.1f}", "xyaxes": lookat_xyaxes(ccam_pos, ccam_tgt), "fovy": "48"})
+
+    ridge_pos = (mx_max - 40.0, m_cy + 30.0, terrain.get_height(mx_max - 40.0, m_cy + 30.0) + 28.0)
+    ridge_tgt = (lx_max - 30.0, 0.5 * (ly_min + ly_max), 2.0)
+    ET.SubElement(world, "camera", {"name": "meadow_ridge", "mode": "fixed", "pos": f"{ridge_pos[0]:.1f} {ridge_pos[1]:.1f} {ridge_pos[2]:.1f}", "xyaxes": lookat_xyaxes(ridge_pos, ridge_tgt), "fovy": "52"})
+
     # -----------------------------------------------------------------------
-    # Benches (exact OSM bench + curated lakeside/park benches along footpaths)
+    # Benches along In-Park Footpaths
     # -----------------------------------------------------------------------
     benches_body = ET.SubElement(world, "body", {"name": "park_benches"})
     bench_positions: List[Point2D] = []
 
-    # 1. Exact OSM bench(es)
     for idx, (nid, (bx, by)) in enumerate(osm_benches):
         _, closest_pt, tan = nearest_point_on_segments((bx, by), all_path_segs_only)
-        # Face toward the nearest path/lake
         vx, vy = closest_pt[0] - bx, closest_pt[1] - by
-        if math.hypot(vx, vy) < 0.2:
-            yaw = math.atan2(tan[1], tan[0])
-        else:
-            yaw = math.atan2(vy, vx) - math.pi * 0.5
-        add_bench(benches_body, f"bench_osm_{idx}", bx, by, yaw)
+        yaw = math.atan2(tan[1], tan[0]) if math.hypot(vx, vy) < 0.3 else math.atan2(vy, vx) - math.pi * 0.5
+        add_bench(benches_body, f"bench_osm_{idx}", bx, by, terrain.get_height(bx, by), yaw)
         bench_positions.append((bx, by))
-        obstacles_data["boxes"].append(
-            {"id": f"bench_osm_{idx}", "type": "bench", "x": round(bx, 3), "y": round(by, 3), "half_x": 0.90, "half_y": 0.35, "yaw": round(yaw, 4)}
-        )
+        obstacles_data["boxes"].append({"id": f"bench_osm_{idx}", "type": "bench", "x": round(bx, 2), "y": round(by, 2), "half_x": 0.95, "half_y": 0.38, "yaw": round(yaw, 4)})
 
-    # 2. Additional park benches neatly aligned beside key lakeside/park paths
     curated_bench_hints = [
-        (2.4, -8.5),    # East lakeside promenade facing water
-        (1.8, 12.0),    # North lakeside path facing water
-        (16.0, -9.8),   # Gravel path leading to Humphry's Cafe
-        (25.2, 12.0),   # North-south main walkway toward playground
-        (-36.5, -10.0), # West lakeside trail
+        (pier_xy[0] + 22.0, pier_xy[1] - 40.0),
+        (pier_xy[0] + 22.0, pier_xy[1] + 95.0),
+        (cafe_xy[0] + 8.0, cafe_xy[1] + 80.0),
+        (m_cx + 15.0, m_cy - 10.0),
+        (m_cx + 80.0, m_cy - 30.0),
+        (m_cx + 25.0, m_cy + 120.0),
+        (lx_max + 20.0, ly_max - 60.0),
+        (lx_max - 95.0, 0.5 * (ly_min + ly_max)),
     ]
     for idx, hint in enumerate(curated_bench_hints):
         _, closest_pt, tan = nearest_point_on_segments(hint, all_path_segs_only)
@@ -1758,52 +2323,56 @@ def build_park(
         nx, ny = -ty, tx
         if (hint[0] - closest_pt[0]) * nx + (hint[1] - closest_pt[1]) * ny < 0:
             nx, ny = -nx, -ny
-        bx = closest_pt[0] + nx * 1.75
-        by = closest_pt[1] + ny * 1.75
-        if any(point_in_polygon((bx, by), lp) for lp in lake_outers):
+        bx, by = closest_pt[0] + nx * 2.4, closest_pt[1] + ny * 2.4
+        if not park_lookup.contains(bx, by):
             continue
-        if any(math.hypot(bx - px, by - py) < 2.8 for px, py in placed_bin_positions):
+        if any(point_in_polygon((bx, by), lp) or point_to_polygon_edge_dist((bx, by), lp) < 2.2 for lp in lake_outers):
+            continue
+        if any(math.hypot(bx - px, by - py) < 5.0 for px, py in placed_bin_positions + bench_positions):
             continue
         yaw = math.atan2(-ny, -nx) - math.pi * 0.5
-        add_bench(benches_body, f"bench_park_{idx}", bx, by, yaw)
+        add_bench(benches_body, f"bench_park_{idx}", bx, by, terrain.get_height(bx, by), yaw)
         bench_positions.append((bx, by))
-        obstacles_data["boxes"].append(
-            {"id": f"bench_park_{idx}", "type": "bench", "x": round(bx, 3), "y": round(by, 3), "half_x": 0.90, "half_y": 0.35, "yaw": round(yaw, 4)}
-        )
+        obstacles_data["boxes"].append({"id": f"bench_park_{idx}", "type": "bench", "x": round(bx, 2), "y": round(by, 2), "half_x": 0.95, "half_y": 0.38, "yaw": round(yaw, 4)})
 
     # -----------------------------------------------------------------------
-    # Trees & Woodland Areas (OSM natural=tree + OSM woodland polygons)
+    # Accurate 3D Trees (STRICTLY inside OSM Woodland Polygons + Mapped tree/tree_row ONLY)
+    # Zero random trees on open meadow or footpaths!
     # -----------------------------------------------------------------------
-    trees_body = ET.SubElement(world, "body", {"name": "trees_and_woodland"})
-    foliage_mats = ("mat_foliage_1", "mat_foliage_2", "mat_foliage_3")
+    trees_body = ET.SubElement(world, "body", {"name": "woodland_trees"})
+    foliage_mats = ("mat_foliage_1", "mat_foliage_2", "mat_foliage_3", "mat_foliage_4", "mat_foliage_5", "mat_foliage_6")
     placed_trees: List[Point2D] = []
+    building_polys = (
+        [p for _, p in cafe_buildings]
+        + [p for _, p in shed_buildings]
+        + [p for _, p in playgrounds]
+        + [p for _, p in plaza_polys]
+        + [p for _, p in piers]
+    )
 
-    building_polys = [p for _, p in cafe_buildings] + [p for _, p in shed_buildings] + [p for _, p in playgrounds] + [p for _, p in plaza_polys] + [p for _, p in piers]
+    def is_in_woodland(pt: Point2D) -> bool:
+        for outer, inners in park_woodland_regions:
+            if point_in_polygon(pt, outer) and not any(point_in_polygon(pt, h) for h in inners):
+                return True
+        return False
 
-    def is_valid_tree_spot(pt: Point2D, allow_island: bool = False, min_spacing: float = 4.6) -> bool:
+    def is_valid_tree_spot(pt: Point2D, allow_island: bool = False, min_spacing: float = 11.5) -> bool:
         x, y = pt
-        if not (-half + 2.2 <= x <= half - 2.2 and -half + 2.2 <= y <= half - 2.2):
-            return False
-        # Keep Spot spawn area around (0, 0) open
-        if math.hypot(x, y) < 4.5:
+        if not park_lookup.contains(x, y):
             return False
         on_island = any(point_in_polygon(pt, ip) for ip in lake_islands)
         if any(point_in_polygon(pt, lp) for lp in lake_outers) and not (allow_island and on_island):
             return False
         if not on_island:
+            if any(point_to_polygon_edge_dist(pt, lp) < 2.2 for lp in lake_outers):
+                return False
             d_path, _, _ = nearest_point_on_segments(pt, all_path_segs_only)
-            if d_path < 2.4:
+            if d_path < 3.6:
                 return False
             for bp in building_polys:
-                if point_in_polygon(pt, bp):
+                if point_in_polygon(pt, bp) or point_to_polygon_edge_dist(pt, bp) < 3.5:
                     return False
-                # Also keep clear of building walls by 2.2m
-                for i in range(len(bp)):
-                    if point_to_segment_dist(pt, bp[i], bp[(i + 1) % len(bp)]) < 2.2:
-                        return False
-            if any(math.hypot(x - px, y - py) < 3.0 for px, py in placed_bin_positions):
-                return False
-            if any(math.hypot(x - px, y - py) < 2.5 for px, py in bench_positions):
+            if any(math.hypot(x - px, y - py) < 4.5 for px, py in placed_bin_positions + bench_positions):
                 return False
         if any(math.hypot(x - tx, y - ty) < min_spacing for tx, ty in placed_trees):
             return False
@@ -1811,149 +2380,107 @@ def build_park(
 
     tree_counter = 0
 
-    # 1. Explicit OSM natural=tree nodes
-    for nid, pt in osm_trees:
-        if is_valid_tree_spot(pt, min_spacing=2.5):
-            h = rng.uniform(4.8, 6.4)
-            tr = rng.uniform(0.18, 0.25)
-            add_tree(
-                trees_body,
-                f"tree_osm_{tree_counter}",
-                pt[0],
-                pt[1],
-                0.0,
-                height=h,
-                trunk_r=tr,
-                canopy_r=rng.uniform(1.6, 2.2),
-                foliage_mat=rng.choice(foliage_mats),
-                rng=rng,
-            )
-            obstacles_data["circles"].append(
-                {"id": f"tree_osm_{tree_counter}", "type": "tree", "x": round(pt[0], 3), "y": round(pt[1], 3), "radius": round(tr + 0.15, 3)}
-            )
+    # 1. Explicit OSM natural=tree nodes & natural=tree_row points
+    for pt in [p for _, p in osm_trees] + osm_tree_row_pts:
+        if is_valid_tree_spot(pt, min_spacing=6.0):
+            h = rng.uniform(9.0, 14.0)
+            tr = rng.uniform(0.28, 0.42)
+            add_tree(trees_body, f"tree_osm_{tree_counter}", pt[0], pt[1], terrain.get_height(pt[0], pt[1]), h, tr, rng.uniform(3.2, 4.8), rng.choice(foliage_mats), rng)
+            obstacles_data["circles"].append({"id": f"tree_osm_{tree_counter}", "type": "tree", "x": round(pt[0], 2), "y": round(pt[1], 2), "radius": round(tr + 0.25, 2)})
             placed_trees.append(pt)
             tree_counter += 1
 
-    # 2. Wooded island trees (raised z_base = 0.20)
+    # 2. Wooded island trees inside Highams Park Lake
     for island_poly in lake_islands:
-        xs = [p[0] for p in island_poly]
-        ys = [p[1] for p in island_poly]
-        for _ in range(40):
-            cand = (rng.uniform(min(xs), max(xs)), rng.uniform(min(ys), max(ys)))
-            if point_in_polygon(cand, island_poly) and is_valid_tree_spot(cand, allow_island=True, min_spacing=2.1):
-                add_tree(
-                    trees_body,
-                    f"tree_island_{tree_counter}",
-                    cand[0],
-                    cand[1],
-                    0.20,
-                    height=rng.uniform(3.8, 5.4),
-                    trunk_r=rng.uniform(0.14, 0.20),
-                    canopy_r=rng.uniform(1.25, 1.75),
-                    foliage_mat=rng.choice(foliage_mats),
-                    rng=rng,
-                )
+        xs_i = [p[0] for p in island_poly]
+        ys_i = [p[1] for p in island_poly]
+        for _ in range(35):
+            cand = (rng.uniform(min(xs_i), max(xs_i)), rng.uniform(min(ys_i), max(ys_i)))
+            if point_in_polygon(cand, island_poly) and is_valid_tree_spot(cand, allow_island=True, min_spacing=5.5):
+                add_tree(trees_body, f"tree_island_{tree_counter}", cand[0], cand[1], terrain.get_height(cand[0], cand[1]), rng.uniform(7.5, 11.5), rng.uniform(0.22, 0.34), rng.uniform(2.6, 3.8), rng.choice(foliage_mats), rng)
                 placed_trees.append(cand)
                 tree_counter += 1
 
-    # 3. Populate OSM woodland polygons (jittered grid for natural canopy density)
-    grid_step = 5.4
-    gx = -half + 3.0
-    while gx <= half - 3.0:
-        gy = -half + 3.0
-        while gy <= half - 3.0:
-            cand = (gx + rng.uniform(-1.8, 1.8), gy + rng.uniform(-1.8, 1.8))
-            in_wood = False
-            for outer, inners in woodland_regions:
-                if point_in_polygon(cand, outer) and not any(point_in_polygon(cand, h) for h in inners):
-                    in_wood = True
-                    break
-            if in_wood and is_valid_tree_spot(cand, min_spacing=4.4):
-                h = rng.uniform(4.4, 7.0)
-                tr = rng.uniform(0.17, 0.27)
-                add_tree(
-                    trees_body,
-                    f"tree_wood_{tree_counter}",
-                    cand[0],
-                    cand[1],
-                    0.0,
-                    height=h,
-                    trunk_r=tr,
-                    canopy_r=rng.uniform(1.55, 2.35),
-                    foliage_mat=rng.choice(foliage_mats),
-                    rng=rng,
-                )
-                obstacles_data["circles"].append(
-                    {"id": f"tree_wood_{tree_counter}", "type": "tree", "x": round(cand[0], 3), "y": round(cand[1], 3), "radius": round(tr + 0.15, 3)}
-                )
-                placed_trees.append(cand)
-                tree_counter += 1
-            gy += grid_step
-        gx += grid_step
-
-    # 4. A few scattered parkland specimen trees in the eastern lawn (The Highams Park)
-    lawn_tree_candidates = [
-        (12.0, 22.0), (18.0, 32.0), (37.0, 24.0), (39.0, 6.0),
-        (36.0, -14.0), (14.0, -26.0), (36.0, -34.0), (9.0, 36.0),
-        (38.0, 39.0), (15.0, 8.5), (34.0, -2.0),
-    ]
-    for cand in lawn_tree_candidates:
-        if is_valid_tree_spot(cand, min_spacing=5.0):
-            h = rng.uniform(5.0, 6.8)
-            tr = rng.uniform(0.20, 0.28)
-            add_tree(
-                trees_body,
-                f"tree_lawn_{tree_counter}",
-                cand[0],
-                cand[1],
-                0.0,
-                height=h,
-                trunk_r=tr,
-                canopy_r=rng.uniform(1.8, 2.5),
-                foliage_mat=rng.choice(foliage_mats),
-                rng=rng,
-            )
-            obstacles_data["circles"].append(
-                {"id": f"tree_lawn_{tree_counter}", "type": "tree", "x": round(cand[0], 3), "y": round(cand[1], 3), "radius": round(tr + 0.15, 3)}
-            )
-            placed_trees.append(cand)
-            tree_counter += 1
+    # 3. Dense woodland forest ONLY inside OSM natural=wood / landuse=forest polygons
+    #    (strictly excluding open meadows and woodland inner grassy clearings!)
+    wood_grid_step = 13.5
+    gx = xmin + 8.0
+    while gx <= xmax - 8.0:
+        gy = ymin + 8.0
+        while gy <= ymax - 8.0:
+            cand = (gx + rng.uniform(-4.5, 4.5), gy + rng.uniform(-4.5, 4.5))
+            if is_in_woodland(cand) and not any(point_in_polygon(cand, mp) for mp in park_meadow_polys):
+                if is_valid_tree_spot(cand, min_spacing=10.2):
+                    h = rng.uniform(8.5, 15.2)
+                    tr = rng.uniform(0.26, 0.44)
+                    add_tree(
+                        trees_body,
+                        f"tree_wood_{tree_counter}",
+                        cand[0],
+                        cand[1],
+                        terrain.get_height(cand[0], cand[1]),
+                        height=h,
+                        trunk_r=tr,
+                        canopy_r=rng.uniform(3.4, 5.4),
+                        foliage_mat=rng.choice(foliage_mats),
+                        rng=rng,
+                    )
+                    obstacles_data["circles"].append(
+                        {"id": f"tree_wood_{tree_counter}", "type": "tree", "x": round(cand[0], 2), "y": round(cand[1], 2), "radius": round(tr + 0.25, 2)}
+                    )
+                    placed_trees.append(cand)
+                    tree_counter += 1
+            gy += wood_grid_step
+        gx += wood_grid_step
 
     # -----------------------------------------------------------------------
-    # Clustered Random Litter Spawning with Strict Rejection + Reachability
+    # Clustered Litter Spawning (50-60 Items, Strictly In-Park Walkable Ground)
+    # Excludes: outside park, lake (+2.5m), streams, fenced playgrounds, dense woodland interiors
     # -----------------------------------------------------------------------
     litter_rng = random.Random(seed + 101)
-    n_cells, grid_res, reachable_cells = build_reachable_grid(
-        half=half,
+    meadow_seed_pts = [
+        (m_cx, m_cy),
+        (cafe_xy[0] + 20.0, cafe_xy[1] + 45.0),
+        (m_cx + 45.0, m_cy + 20.0),
+        (pier_xy[0] + 25.0, pier_xy[1] + 35.0),
+    ]
+    nx_r, ny_r, res_r, reachable_cells = build_reachable_grid(
+        xmin=xmin,
+        xmax=xmax,
+        ymin=ymin,
+        ymax=ymax,
+        park_lookup=park_lookup,
         obstacles=obstacles_data,
-        resolution=0.75,
-        robot_radius=0.55,
-        lake_buffer=1.5,
-        start_xy=(0.0, 0.0),
+        terrain=terrain,
+        resolution=2.0,
+        robot_radius=0.65,
+        lake_buffer=2.2,
+        max_walkable_slope_deg=22.0,
+        seed_candidates=meadow_seed_pts,
     )
 
     def is_cell_reachable(x: float, y: float) -> bool:
-        ix = int(math.floor((x + half) / grid_res))
-        iy = int(math.floor((y + half) / grid_res))
+        ix = int(math.floor((x - xmin) / res_r))
+        iy = int(math.floor((y - ymin) / res_r))
         return (ix, iy) in reachable_cells
 
-    # Realistic park litter hotspots (clustered near lawns, paths, benches, cafe, playground, south/west trails)
+    # Realistic walkable park litter clusters across the full park (open meadows, cafe lawn,
+    # footpaths, lakeside promenades, open lakeside clearings — zero dense woodland interiors!)
     litter_cluster_centers: List[Tuple[float, float, float]] = [
-        (7.5, -2.5, 4.5),     # Central east lakeside lawn
-        (16.0, -10.5, 4.2),   # Gravel path & bench approaching Humphry's Cafe
-        (25.0, -2.0, 4.0),    # North of Humphry's Cafe plaza & walkway
-        (19.0, 12.0, 5.0),    # Central-east open lawn & walkways
-        (24.0, 24.0, 4.8),    # Upper park lawn approaching playground
-        (8.0, 22.0, 5.0),     # North-central park meadow
-        (10.0, -22.0, 5.0),   # South-east lawn & lakeside path
-        (-5.0, -35.0, 4.2),   # South lakeside promenade near footbridge
-        (33.0, -18.0, 5.0),   # Far southeast lawn
-        (34.0, 10.0, 4.8),    # Far east lawn
-        (-36.5, 8.0, 3.8),    # West lakeside trail (if reachable via south corridor)
-        (-36.5, -14.0, 3.8),  # Southwest lakeside trail
+        (cafe_xy[0] + 18.0, cafe_xy[1] + 35.0, 18.0),    # Humphry's Cafe & south picnic lawn
+        (cafe_xy[0] + 38.0, cafe_xy[1] + 85.0, 20.0),    # South-central green meadow
+        (pier_xy[0] + 24.0, pier_xy[1] + 28.0, 12.0),    # East lakeside promenade near pier
+        (pier_xy[0] + 28.0, pier_xy[1] + 105.0, 12.0),   # Mid-east lakeside grassy clearing
+        (m_cx - 30.0, m_cy - 45.0, 22.0),                # Playground surround & lower meadow
+        (m_cx + 15.0, m_cy, 28.0),                       # Central Highams Park open meadow
+        (m_cx + 85.0, m_cy - 15.0, 24.0),                # East meadow footpath & lawn
+        (m_cx + 35.0, m_cy + 95.0, 25.0),                # Upper curving meadow footpath
+        (m_cx - 25.0, m_cy + 145.0, 22.0),               # North open meadow
+        (mx_max - 65.0, m_cy + 15.0, 22.0),              # Far east corner meadow
+        (m_cx - 60.0, m_cy + 40.0, 18.0),                # West meadow edge footpath
+        (m_cx + 65.0, m_cy + 65.0, 22.0),                # Northeast ridge meadow
     ]
 
-    # Build a balanced list of litter item templates (~30% HAZARDOUS, ~40% RECYCLABLE, ~30% NON_RECYCLABLE)
     n_haz = round(num_litter * 0.30)
     n_nonrec = round(num_litter * 0.30)
     n_rec = num_litter - n_haz - n_nonrec
@@ -1961,175 +2488,140 @@ def build_park(
     haz_items = [it for it in LITTER_CATALOG if it["category"] == "HAZARDOUS"]
     nonrec_items = [it for it in LITTER_CATALOG if it["category"] == "NON_RECYCLABLE"]
 
-    litter_plan: List[Dict[str, Any]] = []
-    for i in range(n_haz):
-        litter_plan.append(haz_items[i % len(haz_items)])
-    for i in range(n_nonrec):
-        litter_plan.append(nonrec_items[i % len(nonrec_items)])
-    for i in range(n_rec):
-        litter_plan.append(rec_items[i % len(rec_items)])
+    litter_plan: List[Dict[str, Any]] = (
+        [haz_items[i % len(haz_items)] for i in range(n_haz)]
+        + [nonrec_items[i % len(nonrec_items)] for i in range(n_nonrec)]
+        + [rec_items[i % len(rec_items)] for i in range(n_rec)]
+    )
     litter_rng.shuffle(litter_plan)
 
     def is_valid_litter_spot(pt: Point2D, placed: Sequence[Point2D]) -> bool:
         x, y = pt
-        # 1. Strict park boundary margin
-        if not (-half + 2.5 <= x <= half - 2.5 and -half + 2.5 <= y <= half - 2.5):
+        # 1. Strictly inside Highams Park boundary (with 3m margin from perimeter fences)
+        if not park_lookup.contains(x, y):
             return False
-        # 2. Keep Spot spawn area around (0, 0) clear
-        if math.hypot(x, y) < 2.2:
-            return False
-        # 3. Strictly outside AND >= 1.8m from lake (exceeds 1.5m requirement)
+        for ox, oy in ((3.0, 0), (-3.0, 0), (0, 3.0), (0, -3.0)):
+            if not park_lookup.contains(x + ox, y + oy):
+                return False
+        # 2. Strictly outside lake (+ 2.5m safety buffer)
         for lp in lake_outers:
-            if point_in_polygon(pt, lp) or point_to_polygon_edge_dist(pt, lp) < 1.8:
+            if point_in_polygon(pt, lp) or point_to_polygon_edge_dist(pt, lp) < 2.5:
                 return False
-        # 4. Keep clear of streams
+        # 3. Exclude dense woodland interiors (allow only open meadow/clearings or within 3.5m of footpath)
+        if is_in_woodland(pt) and not any(point_in_polygon(pt, mp) for mp in park_meadow_polys):
+            d_path, _, _ = nearest_point_on_segments(pt, all_path_segs_only)
+            if d_path > 3.5:
+                return False
+        # 4. Keep clear of streams & steep slopes
         for st in obstacles_data["stream_segments"]:
-            if point_to_segment_dist(pt, tuple(st["p0"]), tuple(st["p1"])) < st["half_width"] + 1.5:
+            if point_to_segment_dist(pt, tuple(st["p0"]), tuple(st["p1"])) < st["half_width"] + 2.0:
                 return False
-        # 5. Keep clear of buildings, sheds, pier, playgrounds
+        if terrain.get_slope_deg(x, y) > 16.0:
+            return False
+        # 5. Keep clear of fenced playgrounds, buildings, pier
         for po in obstacles_data["polygons"]:
             poly = po["polygon"]
-            if point_in_polygon(pt, poly) or point_to_polygon_edge_dist(pt, poly) < 1.2:
+            if point_in_polygon(pt, poly) or point_to_polygon_edge_dist(pt, poly) < 2.0:
                 return False
-        # 6. Keep clear of benches, bin hubs, bike racks, fences
+        # 6. Keep clear of fences, benches, bins, bike racks
         for bo in obstacles_data["boxes"]:
-            margin = 1.4 if bo["type"] == "bin_hub" else 1.0
+            margin = 2.0 if bo["type"] in ("bin_hub", "fence") else 1.4
             if point_in_obb(pt, bo["x"], bo["y"], bo["half_x"], bo["half_y"], bo["yaw"], margin=margin):
                 return False
-        # 7. Keep clear of trees and cafe tables
+        # 7. Keep clear of trees & cafe tables
         for co in obstacles_data["circles"]:
-            if math.hypot(x - co["x"], y - co["y"]) < co["radius"] + 0.95:
+            if math.hypot(x - co["x"], y - co["y"]) < co["radius"] + 1.5:
                 return False
-        # 8. Minimum spacing from other litter items
-        if any(math.hypot(x - px, y - py) < 0.95 for px, py in placed):
+        # 8. Minimum spacing between litter items
+        if any(math.hypot(x - px, y - py) < 2.5 for px, py in placed):
             return False
-        # 9. Guaranteed A*-reachable from (0, 0) without crossing lake or obstacles
+        # 9. Guaranteed A*-reachable
         if not is_cell_reachable(x, y):
             return False
         return True
 
     litter_metadata: List[Dict[str, Any]] = []
     placed_litter_xy: List[Point2D] = []
-
-    # Filter cluster centers to those near reachable territory
     active_clusters = [c for c in litter_cluster_centers if is_cell_reachable(c[0], c[1])]
     if not active_clusters:
-        active_clusters = [(8.0, 0.0, 8.0)]
+        active_clusters = [(m_cx, m_cy, 35.0)]
 
     for idx, item in enumerate(litter_plan):
         chosen: Optional[Point2D] = None
-        # Try clustered Gaussian sampling first
-        for attempt in range(400):
+        for attempt in range(450):
             cx, cy, sigma = active_clusters[(idx + attempt // 25) % len(active_clusters)]
             cand = (litter_rng.gauss(cx, sigma), litter_rng.gauss(cy, sigma))
             if is_valid_litter_spot(cand, placed_litter_xy):
                 chosen = cand
                 break
-        # Fallback uniform rejection sampling across the park if a cluster was tight
         if chosen is None:
-            for _ in range(1000):
-                cand = (litter_rng.uniform(-half + 3.0, half - 3.0), litter_rng.uniform(-half + 3.0, half - 3.0))
+            for _ in range(1500):
+                cand = (litter_rng.uniform(mx_min, mx_max), litter_rng.uniform(my_min, my_max))
                 if is_valid_litter_spot(cand, placed_litter_xy):
                     chosen = cand
                     break
         if chosen is None:
-            raise RuntimeError(f"Could not find a valid reachable spot for litter item {idx}")
+            raise RuntimeError(f"Could not find valid walkable park spot for litter item {idx}")
 
         lx, ly = chosen
         placed_litter_xy.append(chosen)
-
-        # Sit cleanly on top of footpaths/plaza (z=0.021) or grass (z=0.005)
-        d_path, _, _ = nearest_point_on_segments(chosen, all_path_segs_only)
-        on_plaza = any(point_in_polygon(chosen, pp) for _, pp in plaza_polys)
-        lz = 0.021 if (d_path < 1.15 or on_plaza) else 0.005
+        lz = terrain.get_height(lx, ly) + 0.018
         lyaw = litter_rng.uniform(0.0, 2.0 * math.pi)
 
         stem = item["stem"]
         litter_id = f"litter_{idx:02d}"
         mocap_name = f"{litter_id}_{stem}"
-
-        # Top-level mocap="true" body directly under <worldbody> (required by MuJoCo)
         l_body = ET.SubElement(
             world,
             "body",
-            {
-                "name": mocap_name,
-                "mocap": "true",
-                "pos": f"{lx:.3f} {ly:.3f} {lz:.3f}",
-                "quat": yaw_to_quat(lyaw),
-            },
+            {"name": mocap_name, "mocap": "true", "pos": f"{lx:.3f} {ly:.3f} {lz:.3f}", "quat": yaw_to_quat(lyaw)},
         )
-        add_geom(
-            l_body,
-            name=f"geom_{mocap_name}",
-            type="mesh",
-            mesh=f"mesh_litter_{stem}",
-            material=f"mat_litter_{stem}",
-            contype="0",
-            conaffinity="0",
-        )
-
+        add_geom(l_body, name=f"geom_{mocap_name}", type="mesh", mesh=f"mesh_litter_{stem}", material=f"mat_litter_{stem}", contype="0", conaffinity="0")
         litter_metadata.append(
-            {
-                "id": litter_id,
-                "mocap_name": mocap_name,
-                "mesh": stem,
-                "category": item["category"],
-                "x": round(lx, 3),
-                "y": round(ly, 3),
-                "z": round(lz, 3),
-            }
+            {"id": litter_id, "mocap_name": mocap_name, "mesh": stem, "category": item["category"], "x": round(lx, 2), "y": round(ly, 2), "z": round(lz, 3)}
         )
 
-    # Write pretty-formatted MJCF XML
+    # Write pretty MJCF XML and JSON metadata
     ET.indent(mjcf, space="  ")
-    xml_text = ET.tostring(mjcf, encoding="unicode")
-    out_path.write_text(xml_text + "\n", encoding="utf-8")
+    out_path.write_text(ET.tostring(mjcf, encoding="unicode") + "\n", encoding="utf-8")
 
-    # Export JSON metadata files for fleet/AI path planning and sorting controllers
-    out_dir = out_path.parent
     litter_json_path = out_dir / "park_litter.json"
     bins_json_path = out_dir / "park_bins.json"
     obstacles_json_path = out_dir / "park_obstacles.json"
-
     litter_json_path.write_text(json.dumps(litter_metadata, indent=2) + "\n", encoding="utf-8")
     bins_json_path.write_text(json.dumps(bins_metadata, indent=2) + "\n", encoding="utf-8")
     obstacles_json_path.write_text(json.dumps(obstacles_data, indent=2) + "\n", encoding="utf-8")
 
-    cat_counts = {
-        c: sum(1 for item in litter_metadata if item["category"] == c)
-        for c in ("HAZARDOUS", "RECYCLABLE", "NON_RECYCLABLE")
-    }
-    print(f"Generated {out_path} ({world_size_m:.0f}m x {world_size_m:.0f}m, scale={scale:.3f}x of {raw_span_m:.0f}m OSM crop)")
-    print(f"  Lake polygons: {len(lake_mesh_names)}, Islands: {len(island_mesh_names)}, Streams: {len(streams)}")
-    print(f"  Footpath segments: {len(footpath_segments)}, Plazas: {len(plaza_mesh_names)}, Bridges: {len(bridges)}")
-    print(f"  Buildings: {len(cafe_buildings)} cafe, {len(shed_buildings)} sheds, {len(piers)} pier, {len(playgrounds)} playground(s)")
-    print(f"  Benches: {len(bench_positions)} ({len(osm_benches)} from OSM), Bike racks: {len(osm_bike_racks)}, Trees: {tree_counter}")
-    n_hubs = len(station_specs)
-    print(f"  Waste sorting bins: {len(placed_bin_positions)} across {n_hubs} hubs ({n_hubs} RECYCLABLE, {n_hubs} NON_RECYCLABLE, {n_hubs} HAZARDOUS)")
-    print(f"  Litter items: {len(litter_metadata)} mocap bodies (HAZARDOUS={cat_counts['HAZARDOUS']}, RECYCLABLE={cat_counts['RECYCLABLE']}, NON_RECYCLABLE={cat_counts['NON_RECYCLABLE']})")
-    print(f"  Exported metadata: {litter_json_path.name}, {bins_json_path.name}, {obstacles_json_path.name}")
+    cat_counts = {c: sum(1 for it in litter_metadata if it["category"] == c) for c in ("HAZARDOUS", "RECYCLABLE", "NON_RECYCLABLE")}
+    print(f"Generated full-scale {out_path} ({xmax - xmin:.0f}m x {ymax - ymin:.0f}m, 1:1 true OSM scale, park-only)")
+    print(f"  OSM source: {osm_path}")
+    print(f"  Procedural Ground Texture: {ground_tex_path.name} ({tex_size}x{tex_size}, matte, NO raw satellite photo)")
+    print(f"  3D Terrain (<hfield> {terrain.nrow}x{terrain.ncol}): source={terrain.source}, z=[{terrain.z_min:.2f}m, {terrain.z_max:.2f}m], z_lake={terrain.z_lake:.2f}m")
+    print(f"  Lake: {len(lake_mesh_names)} polygon ({len(lake_circles)} circles), Islands: {len(lake_islands)}, Streams: {len(streams)}")
+    print(f"  Footpath segments (park-only): {len(footpath_segments)}, Plazas: {len(plaza_polys)}, Bridges: {len(bridges)}")
+    print(f"  Buildings (park-only): {len(cafe_buildings)} cafe, {len(shed_buildings)} sheds, {len(piers)} pier, {len(playgrounds)} playground(s)")
+    print(f"  Woodland Trees (wood/tree/tree_row ONLY): {tree_counter} | 3D Fence Panels: {fence_counter} | Benches: {len(bench_positions)}")
+    print(f"  Waste sorting bins: {len(placed_bin_positions)} across {len(station_specs)} hubs")
+    print(f"  Litter items: {len(litter_metadata)} (HAZARDOUS={cat_counts['HAZARDOUS']}, RECYCLABLE={cat_counts['RECYCLABLE']}, NON_RECYCLABLE={cat_counts['NON_RECYCLABLE']})")
+    print(f"  Exported: {ground_tex_path.name}, {hfield_npy_path.name}, {hfield_json_path.name}, {litter_json_path.name}, {bins_json_path.name}, {obstacles_json_path.name}")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Convert Highams Park OSM data to a MuJoCo MJCF park scene.")
-    parser.add_argument("--osm", type=Path, default=Path("highams_park.osm"), help="Input .osm file path")
-    parser.add_argument("--out", type=Path, default=Path("park.xml"), help="Output MJCF .xml file path")
-    parser.add_argument("--size", type=float, default=DEFAULT_WORLD_SIZE_M, help="Target park width/height in meters (default: 90)")
-    parser.add_argument("--raw-span", type=float, default=DEFAULT_RAW_SPAN_M, help="Real-world OSM crop span in meters (default: 270)")
-    parser.add_argument("--lat", type=float, default=DEFAULT_CENTER_LAT, help="Crop center latitude")
-    parser.add_argument("--lon", type=float, default=DEFAULT_CENTER_LON, help="Crop center longitude")
-    parser.add_argument("--litter", type=int, default=DEFAULT_NUM_LITTER, help="Number of litter items to spawn (default: 40)")
+    parser = argparse.ArgumentParser(description="Build full-scale 3D Highams Park MuJoCo scene (OSM + LiDAR DTM, procedural ground map).")
+    parser.add_argument("--mapping-dir", type=Path, default=DEFAULT_MAPPING_DIR)
+    parser.add_argument("--osm", type=Path, default=None)
+    parser.add_argument("--out", type=Path, default=Path("park.xml"))
+    parser.add_argument("--litter", type=int, default=DEFAULT_NUM_LITTER)
+    parser.add_argument("--tex-size", type=int, default=DEFAULT_TEX_SIZE)
+    parser.add_argument("--hfield-res", type=int, default=DEFAULT_HFIELD_MAX_RES)
     args = parser.parse_args()
-
     build_park(
-        osm_path=args.osm,
+        mapping_dir=args.mapping_dir,
+        osm_override=args.osm,
         out_path=args.out,
-        world_size_m=args.size,
-        raw_span_m=args.raw_span,
-        center_lat=args.lat,
-        center_lon=args.lon,
         num_litter=args.litter,
+        tex_size=args.tex_size,
+        hfield_max_res=args.hfield_res,
     )
 
 

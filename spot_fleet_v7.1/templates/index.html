@@ -1,0 +1,608 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spot Fleet Orchestrator — Edge AI Live Telemetry</title>
+  <style>
+    :root {
+      --bg-main: #0b0f17;
+      --bg-panel: #131b29;
+      --bg-card: #182234;
+      --border: #26354d;
+      --text-main: #e6edf7;
+      --text-dim: #8ca0ba;
+      --accent-cyan: #0dcaf0;
+      --accent-green: #10b981;
+      --accent-amber: #f59e0b;
+      --accent-red: #ef4444;
+      --accent-purple: #a855f7;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background-color: var(--bg-main);
+      color: var(--text-main);
+      min-height: 100vh;
+      padding: 20px 26px;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      padding: 16px 22px;
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      margin-bottom: 22px;
+    }
+
+    .title-group h1 {
+      font-size: 1.28rem;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      color: #ffffff;
+    }
+
+    .title-group p {
+      font-size: 0.84rem;
+      color: var(--text-dim);
+      margin-top: 4px;
+    }
+
+    .header-metrics {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      flex-wrap: wrap;
+    }
+
+    .metric-pill {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 0.82rem;
+    }
+
+    .metric-pill span {
+      color: var(--text-dim);
+      margin-right: 6px;
+    }
+
+    .metric-pill strong {
+      color: var(--accent-cyan);
+      font-family: "JetBrains Mono", monospace;
+    }
+
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 14px;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      background: rgba(239, 68, 68, 0.15);
+      color: #fca5a5;
+      border: 1px solid rgba(239, 68, 68, 0.4);
+    }
+
+    .status-badge.online {
+      background: rgba(16, 185, 129, 0.16);
+      color: #6ee7b7;
+      border-color: rgba(16, 185, 129, 0.45);
+    }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    .strategy-panel {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px 22px;
+      margin-bottom: 24px;
+    }
+
+    .panel-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .panel-header h2 {
+      font-size: 1.02rem;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .model-tag {
+      font-size: 0.75rem;
+      font-family: "JetBrains Mono", monospace;
+      padding: 3px 9px;
+      border-radius: 6px;
+      background: rgba(13, 202, 240, 0.14);
+      color: var(--accent-cyan);
+      border: 1px solid rgba(13, 202, 240, 0.35);
+    }
+
+    .zones-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px;
+    }
+
+    .zone-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+    }
+
+    .zone-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 8px;
+    }
+
+    .zone-name {
+      font-weight: 700;
+      font-size: 0.9rem;
+    }
+
+    .zone-weight-badge {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.82rem;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 6px;
+    }
+
+    .weight-priority {
+      background: rgba(16, 185, 129, 0.18);
+      color: #6ee7b7;
+      border: 1px solid rgba(16, 185, 129, 0.4);
+    }
+
+    .weight-neutral {
+      background: rgba(13, 202, 240, 0.15);
+      color: #7dd3fc;
+      border: 1px solid rgba(13, 202, 240, 0.35);
+    }
+
+    .weight-avoid {
+      background: rgba(245, 158, 11, 0.18);
+      color: #fcd34d;
+      border: 1px solid rgba(245, 158, 11, 0.45);
+    }
+
+    .bar-bg {
+      width: 100%;
+      height: 7px;
+      background: #0d131f;
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 8px 0;
+    }
+
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.25s ease;
+    }
+
+    .zone-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.78rem;
+      color: var(--text-dim);
+    }
+
+    .fleet-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+      gap: 18px;
+    }
+
+    .robot-card {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .robot-card-header {
+      padding: 14px 16px;
+      background: var(--bg-card);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .robot-title {
+      font-weight: 700;
+      font-size: 0.96rem;
+    }
+
+    .state-badge {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 4px 8px;
+      border-radius: 6px;
+      background: rgba(140, 160, 186, 0.15);
+      color: #cbd5e1;
+      border: 1px solid rgba(140, 160, 186, 0.35);
+    }
+
+    .state-APPROACH_TRASH, .state-DELIVER_TO_BIN {
+      background: rgba(13, 202, 240, 0.16);
+      color: #67e8f9;
+      border-color: rgba(13, 202, 240, 0.4);
+    }
+
+    .state-VISION_CLASSIFY_CLOSEUP {
+      background: rgba(168, 85, 247, 0.22);
+      color: #d8b4fe;
+      border-color: rgba(168, 85, 247, 0.55);
+    }
+
+    .state-PICKUP_GRASP, .state-DROP_IN_BIN {
+      background: rgba(16, 185, 129, 0.2);
+      color: #6ee7b7;
+      border-color: rgba(16, 185, 129, 0.45);
+    }
+
+    .state-YIELD_STOP_FOR_HUMAN {
+      background: rgba(239, 68, 68, 0.22);
+      color: #fca5a5;
+      border-color: rgba(239, 68, 68, 0.5);
+    }
+
+    .camera-viewport {
+      position: relative;
+      width: 100%;
+      height: 215px;
+      background: #070a10;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .camera-viewport img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: none;
+    }
+
+    .camera-placeholder {
+      text-align: center;
+      color: var(--text-dim);
+      font-size: 0.8rem;
+      padding: 20px;
+    }
+
+    .camera-overlay-tag {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.7rem;
+      padding: 3px 8px;
+      border-radius: 4px;
+      background: rgba(11, 15, 23, 0.82);
+      color: var(--accent-cyan);
+      border: 1px solid var(--border);
+    }
+
+    .robot-body {
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      font-size: 0.83rem;
+    }
+
+    .kv-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .kv-label {
+      color: var(--text-dim);
+    }
+
+    .kv-val {
+      font-family: "JetBrains Mono", monospace;
+      color: var(--text-main);
+      text-align: right;
+    }
+
+    .paligemma-box {
+      margin-top: 6px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: #101725;
+      border: 1px solid var(--border);
+    }
+
+    .paligemma-title {
+      font-size: 0.73rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--accent-purple);
+      font-weight: 700;
+      margin-bottom: 4px;
+    }
+
+    .paligemma-Output {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.8rem;
+      color: #e2e8f0;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="title-group">
+      <h1>MUJOCO 4.0 — HIGHAMS PARK SPOT FLEET ORCHESTRATOR DASHBOARD</h1>
+      <p>ZeroMQ Real-Time Telemetry (tcp://127.0.0.1:5555) &bull; Hungarian Optimizer &bull; 5-Item Backpack &bull; Edge AI</p>
+    </div>
+    <div class="header-metrics">
+      <div class="metric-pill"><span>Sim Time:</span><strong id="sim-time">0.0s</strong></div>
+      <div class="metric-pill"><span>Next Gemma-2 Strategy:</span><strong id="next-strat">30.0s</strong></div>
+      <div class="metric-pill"><span>Free Litter:</span><strong id="free-trash">0</strong></div>
+      <div class="metric-pill"><span>Total Sorted:</span><strong id="total-binned">0</strong></div>
+      <div id="conn-badge" class="status-badge">
+        <span class="dot"></span>
+        <span id="conn-text">AWAITING ZMQ (PORT 5555)</span>
+      </div>
+    </div>
+  </header>
+
+  <section class="strategy-panel">
+    <div class="panel-header">
+      <h2>
+        Global Edge Strategy — Zone Priority Cost Multipliers
+        <span class="model-tag" id="strat-model-tag">google/gemma-2-2b-it</span>
+      </h2>
+      <span style="font-size: 0.8rem; color: var(--text-dim);">
+        Lower weight (&lt;1.0) = High-Priority Dispatch &bull; Higher weight (&gt;1.2) = Congested / Pedestrian Avoidance
+      </span>
+    </div>
+    <div class="zones-grid" id="zones-container"></div>
+  </section>
+
+  <section class="fleet-grid" id="fleet-container"></section>
+
+  <script>
+    let renderedRobotIds = [];
+
+    const ZONE_ORDER = [
+      "ZONE_CENTER",
+      "ZONE_NW",
+      "ZONE_NE",
+      "ZONE_SW",
+      "ZONE_SE"
+    ];
+
+    function buildRobotCardHtml(rid) {
+      return `
+        <div class="robot-card" id="card-${rid}">
+          <div class="robot-card-header">
+            <span class="robot-title">${rid}</span>
+            <span class="state-badge" id="state-${rid}">IDLE_AWAITING_DISPATCH</span>
+          </div>
+          <div class="camera-viewport">
+            <img id="cam-img-${rid}" alt="${rid} Front Camera" />
+            <div class="camera-placeholder" id="cam-empty-${rid}">
+              ${rid} Front Camera<br/>
+              <span style="font-size:0.74rem;">224x224 crop activates on VISION_CLASSIFY_CLOSEUP</span>
+            </div>
+            <span class="camera-overlay-tag" id="cam-tag-${rid}">STANDBY</span>
+          </div>
+          <div class="robot-body">
+            <div class="kv-row">
+              <span class="kv-label">Position / Zone:</span>
+              <span class="kv-val" id="pos-${rid}">(0.00, 0.00) &bull; ZONE_CENTER</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-label">Backpack Load:</span>
+              <span class="kv-val" id="backpack-${rid}">0 / 5</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-label">Assigned Target:</span>
+              <span class="kv-val" id="target-${rid}">None</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-label">Items Sorted in Bins:</span>
+              <span class="kv-val" id="sorted-${rid}">0</span>
+            </div>
+            <div class="paligemma-box">
+              <div class="paligemma-title">PaliGemma-3B-mix-224 Inspector</div>
+              <div class="paligemma-Output" id="vision-out-${rid}">Awaiting close-range object inspection...</div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function ensureRobotCards(robotIds) {
+      const sortedIds = [...robotIds].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      if (sortedIds.join(",") === renderedRobotIds.join(",")) return;
+      renderedRobotIds = sortedIds;
+      const fleetEl = document.getElementById("fleet-container");
+      fleetEl.innerHTML = sortedIds.map(buildRobotCardHtml).join("");
+    }
+
+    function initCards() {
+      const zonesEl = document.getElementById("zones-container");
+      zonesEl.innerHTML = ZONE_ORDER.map(z => `
+        <div class="zone-card" id="zone-card-${z}">
+          <div class="zone-top">
+            <span class="zone-name">${z}</span>
+            <span class="zone-weight-badge weight-neutral" id="z-weight-${z}">1.00x</span>
+          </div>
+          <div class="bar-bg">
+            <div class="bar-fill" id="z-bar-${z}" style="width: 33%; background: var(--accent-cyan);"></div>
+          </div>
+          <div class="zone-meta">
+            <span id="z-peds-${z}">Pedestrians: 0</span>
+            <span id="z-trash-${z}">Trash Items: 0</span>
+          </div>
+        </div>
+      `).join("");
+
+      ensureRobotCards(["spot_0", "spot_1", "spot_2", "spot_3", "spot_4"]);
+    }
+
+    function renderTelemetry(data) {
+      const connBadge = document.getElementById("conn-badge");
+      const connText = document.getElementById("conn-text");
+      if (data.connected) {
+        connBadge.classList.add("online");
+        connText.textContent = "ZMQ STREAM LIVE (5555)";
+      } else {
+        connBadge.classList.remove("online");
+        connText.textContent = "AWAITING ZMQ (PORT 5555)";
+      }
+
+      document.getElementById("sim-time").textContent = `${(data.sim_time_s || 0).toFixed(1)}s`;
+      document.getElementById("next-strat").textContent = `${(data.next_strategy_in_s || 0).toFixed(1)}s`;
+
+      if (data.fleet_totals) {
+        document.getElementById("free-trash").textContent = data.fleet_totals.remaining_free_trash ?? 0;
+        document.getElementById("total-binned").textContent = data.fleet_totals.total_binned ?? 0;
+      }
+
+      if (data.strategy) {
+        document.getElementById("strat-model-tag").textContent = data.strategy.source || data.strategy.model_id;
+        const weights = data.strategy.zone_weights || {};
+        const stats = data.strategy.zone_stats || {};
+
+        ZONE_ORDER.forEach(z => {
+          const w = Number(weights[z] ?? 1.0);
+          const st = stats[z] || { pedestrians: 0, trash_items: 0 };
+          const wEl = document.getElementById(`z-weight-${z}`);
+          const barEl = document.getElementById(`z-bar-${z}`);
+          if (wEl && barEl) {
+            wEl.textContent = `${w.toFixed(2)}x`;
+            wEl.className = "zone-weight-badge " + (
+              w < 0.95 ? "weight-priority" : (w > 1.2 ? "weight-avoid" : "weight-neutral")
+            );
+            const pct = Math.min(100, Math.max(12, (w / 3.0) * 100));
+            barEl.style.width = `${pct}%`;
+            barEl.style.background = w < 0.95
+              ? "var(--accent-green)"
+              : (w > 1.2 ? "var(--accent-amber)" : "var(--accent-cyan)");
+          }
+          const pEl = document.getElementById(`z-peds-${z}`);
+          const tEl = document.getElementById(`z-trash-${z}`);
+          if (pEl) pEl.textContent = `Pedestrians: ${st.pedestrians ?? 0}`;
+          if (tEl) tEl.textContent = `Trash Items: ${st.trash_items ?? 0}`;
+        });
+      }
+
+      const robots = data.robots || {};
+      const feeds = data.vision_feeds || {};
+      const robotIds = Object.keys(robots);
+      if (robotIds.length > 0) {
+        ensureRobotCards(robotIds);
+      }
+
+      renderedRobotIds.forEach(rid => {
+        const r = robots[rid];
+        if (r) {
+          const stateEl = document.getElementById(`state-${rid}`);
+          stateEl.textContent = r.task_state;
+          stateEl.className = `state-badge state-${r.task_state}`;
+
+          const [px, py] = r.position || [0, 0];
+          document.getElementById(`pos-${rid}`).textContent = `(${px.toFixed(2)}, ${py.toFixed(2)}) • ${r.zone}`;
+
+          const bpEl = document.getElementById(`backpack-${rid}`);
+          if (bpEl) {
+            const cnt = r.backpack_count ?? 0;
+            const cap = r.backpack_capacity ?? 5;
+            bpEl.textContent = `${cnt} / ${cap}`;
+          }
+
+          if (r.assigned_target) {
+            const t = r.assigned_target;
+            document.getElementById(`target-${rid}`).textContent =
+              `${t.id} • ${t.sub_type} (${t.x}, ${t.y})`;
+          } else {
+            document.getElementById(`target-${rid}`).textContent = "None (Awaiting Dispatch)";
+          }
+
+          document.getElementById(`sorted-${rid}`).textContent = r.total_deposited ?? 0;
+        }
+
+        const feed = feeds[rid];
+        if (feed && feed.image_b64) {
+          const imgEl = document.getElementById(`cam-img-${rid}`);
+          const emptyEl = document.getElementById(`cam-empty-${rid}`);
+          const tagEl = document.getElementById(`cam-tag-${rid}`);
+          imgEl.src = `data:image/jpeg;base64,${feed.image_b64}`;
+          imgEl.style.display = "block";
+          emptyEl.style.display = "none";
+
+          if (feed.active_closeup) {
+            tagEl.textContent = "LIVE PALIGEMMA CLOSEUP";
+            tagEl.style.color = "#d8b4fe";
+          } else if (feed.live_pov) {
+            tagEl.textContent = "LIVE POV CAM";
+            tagEl.style.color = "#6ee7b7";
+          } else {
+            tagEl.textContent = `LAST FRAME (${feed.distance_m}m)`;
+            tagEl.style.color = "var(--accent-cyan)";
+          }
+
+          if (feed.detected_category) {
+            const actionStr = feed.should_pick_up === false ? "AVOID ROCK" : "PICK UP & SORT";
+            document.getElementById(`vision-out-${rid}`).textContent =
+              `${feed.detected_category} (${Math.round((feed.confidence || 0.98) * 100)}%) -> ${actionStr} | ${feed.sub_type}`;
+          }
+        }
+      });
+    }
+
+    initCards();
+    const evtSource = new EventSource("/events");
+    evtSource.onmessage = (event) => {
+      try {
+        const payload = JSON.parse(event.data);
+        renderTelemetry(payload);
+      } catch (err) {
+        console.error("Failed to parse SSE telemetry:", err);
+      }
+    };
+  </script>
+</body>
+</html>
