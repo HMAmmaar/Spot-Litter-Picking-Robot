@@ -1,0 +1,6 @@
+# Material for battery_cell_pack
+newmtl battery_cell_pack_mat
+Kd 0.9000 0.6500 0.1000
+Ks 0.2000 0.2000 0.2000
+Ns 32.0
+map_Kd battery_cell_pack_tex.png

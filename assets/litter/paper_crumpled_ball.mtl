@@ -1,0 +1,6 @@
+# Material for paper_crumpled_ball
+newmtl paper_crumpled_ball_mat
+Kd 0.9200 0.9400 0.9600
+Ks 0.2000 0.2000 0.2000
+Ns 32.0
+map_Kd paper_crumpled_ball_tex.png

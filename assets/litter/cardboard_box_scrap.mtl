@@ -1,0 +1,6 @@
+# Material for cardboard_box_scrap
+newmtl cardboard_box_scrap_mat
+Kd 0.7200 0.4500 0.1500
+Ks 0.2000 0.2000 0.2000
+Ns 32.0
+map_Kd cardboard_box_scrap_tex.png

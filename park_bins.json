@@ -1,0 +1,152 @@
+[
+  {
+    "id": "bin_station1_lakeside_recycling",
+    "hub": "station1_lakeside",
+    "category": "RECYCLABLE",
+    "x": 2.819,
+    "y": 3.332,
+    "approach_x": 2.939,
+    "approach_y": 1.887,
+    "drop_site": "bin_station1_lakeside_recycling_drop_site"
+  },
+  {
+    "id": "bin_station1_lakeside_nonrecycling",
+    "hub": "station1_lakeside",
+    "category": "NON_RECYCLABLE",
+    "x": 3.617,
+    "y": 3.398,
+    "approach_x": 3.736,
+    "approach_y": 1.953,
+    "drop_site": "bin_station1_lakeside_nonrecycling_drop_site"
+  },
+  {
+    "id": "bin_station1_lakeside_hazardous",
+    "hub": "station1_lakeside",
+    "category": "HAZARDOUS",
+    "x": 4.414,
+    "y": 3.464,
+    "approach_x": 4.533,
+    "approach_y": 2.018,
+    "drop_site": "bin_station1_lakeside_hazardous_drop_site"
+  },
+  {
+    "id": "bin_station2_cafe_recycling",
+    "hub": "station2_cafe",
+    "category": "RECYCLABLE",
+    "x": 19.115,
+    "y": -5.87,
+    "approach_x": 19.711,
+    "approach_y": -7.192,
+    "drop_site": "bin_station2_cafe_recycling_drop_site"
+  },
+  {
+    "id": "bin_station2_cafe_nonrecycling",
+    "hub": "station2_cafe",
+    "category": "NON_RECYCLABLE",
+    "x": 19.844,
+    "y": -5.541,
+    "approach_x": 20.44,
+    "approach_y": -6.863,
+    "drop_site": "bin_station2_cafe_nonrecycling_drop_site"
+  },
+  {
+    "id": "bin_station2_cafe_hazardous",
+    "hub": "station2_cafe",
+    "category": "HAZARDOUS",
+    "x": 20.573,
+    "y": -5.213,
+    "approach_x": 21.169,
+    "approach_y": -6.535,
+    "drop_site": "bin_station2_cafe_hazardous_drop_site"
+  },
+  {
+    "id": "bin_station3_playground_recycling",
+    "hub": "station3_playground",
+    "category": "RECYCLABLE",
+    "x": 28.005,
+    "y": 25.68,
+    "approach_x": 26.56,
+    "approach_y": 25.562,
+    "drop_site": "bin_station3_playground_recycling_drop_site"
+  },
+  {
+    "id": "bin_station3_playground_nonrecycling",
+    "hub": "station3_playground",
+    "category": "NON_RECYCLABLE",
+    "x": 28.07,
+    "y": 24.883,
+    "approach_x": 26.625,
+    "approach_y": 24.765,
+    "drop_site": "bin_station3_playground_nonrecycling_drop_site"
+  },
+  {
+    "id": "bin_station3_playground_hazardous",
+    "hub": "station3_playground",
+    "category": "HAZARDOUS",
+    "x": 28.135,
+    "y": 24.086,
+    "approach_x": 26.69,
+    "approach_y": 23.967,
+    "drop_site": "bin_station3_playground_hazardous_drop_site"
+  },
+  {
+    "id": "bin_station4_south_lake_recycling",
+    "hub": "station4_south_lake",
+    "category": "RECYCLABLE",
+    "x": -7.185,
+    "y": -29.828,
+    "approach_x": -8.514,
+    "approach_y": -29.249,
+    "drop_site": "bin_station4_south_lake_recycling_drop_site"
+  },
+  {
+    "id": "bin_station4_south_lake_nonrecycling",
+    "hub": "station4_south_lake",
+    "category": "NON_RECYCLABLE",
+    "x": -7.505,
+    "y": -30.562,
+    "approach_x": -8.834,
+    "approach_y": -29.982,
+    "drop_site": "bin_station4_south_lake_nonrecycling_drop_site"
+  },
+  {
+    "id": "bin_station4_south_lake_hazardous",
+    "hub": "station4_south_lake",
+    "category": "HAZARDOUS",
+    "x": -7.825,
+    "y": -31.295,
+    "approach_x": -9.154,
+    "approach_y": -30.715,
+    "drop_site": "bin_station4_south_lake_hazardous_drop_site"
+  },
+  {
+    "id": "bin_station5_west_lake_recycling",
+    "hub": "station5_west_lake",
+    "category": "RECYCLABLE",
+    "x": -38.182,
+    "y": 17.211,
+    "approach_x": -36.735,
+    "approach_y": 17.11,
+    "drop_site": "bin_station5_west_lake_recycling_drop_site"
+  },
+  {
+    "id": "bin_station5_west_lake_nonrecycling",
+    "hub": "station5_west_lake",
+    "category": "NON_RECYCLABLE",
+    "x": -38.126,
+    "y": 18.009,
+    "approach_x": -36.68,
+    "approach_y": 17.908,
+    "drop_site": "bin_station5_west_lake_nonrecycling_drop_site"
+  },
+  {
+    "id": "bin_station5_west_lake_hazardous",
+    "hub": "station5_west_lake",
+    "category": "HAZARDOUS",
+    "x": -38.071,
+    "y": 18.807,
+    "approach_x": -36.624,
+    "approach_y": 18.706,
+    "drop_site": "bin_station5_west_lake_hazardous_drop_site"
+  }
+]

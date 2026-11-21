@@ -1,0 +1,6 @@
+# Material for glass_jar_bottle
+newmtl glass_jar_bottle_mat
+Kd 0.1500 0.7500 0.8000
+Ks 0.2000 0.2000 0.2000
+Ns 32.0
+map_Kd glass_jar_bottle_tex.png

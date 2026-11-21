@@ -1,0 +1,64 @@
+#usda 1.0
+(
+    defaultPrim = "paper_crumpled_ball"
+    metersPerUnit = 1.0
+    upAxis = "Z"
+)
+
+def Xform "paper_crumpled_ball" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsCollisionAPI", "PhysicsMassAPI", " PhysicsMeshCollisionAPI"]
+    customData = {
+        string semantic_label = "paper"
+    }
+)
+{
+    float physics:mass = 0.0100
+    bool physics:rigidBodyEnabled = true
+    uniform token physics:approximation = "convexHull"
+
+    def Mesh "VisualMesh" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </paper_crumpled_ball/Looks/PreviewMaterial>
+        int[] faceVertexCounts = [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]
+        int[] faceVertexIndices = [0, 1, 19, 0, 19, 18, 36, 1, 0, 37, 18, 19, 1, 2, 20, 1, 20, 19, 36, 2, 1, 37, 19, 20, 2, 3, 21, 2, 21, 20, 36, 3, 2, 37, 20, 21, 3, 4, 22, 3, 22, 21, 36, 4, 3, 37, 21, 22, 4, 5, 23, 4, 23, 22, 36, 5, 4, 37, 22, 23, 5, 6, 24, 5, 24, 23, 36, 6, 5, 37, 23, 24, 6, 7, 25, 6, 25, 24, 36, 7, 6, 37, 24, 25, 7, 8, 26, 7, 26, 25, 36, 8, 7, 37, 25, 26, 8, 9, 27, 8, 27, 26, 36, 9, 8, 37, 26, 27, 9, 10, 28, 9, 28, 27, 36, 10, 9, 37, 27, 28, 10, 11, 29, 10, 29, 28, 36, 11, 10, 37, 28, 29, 11, 12, 30, 11, 30, 29, 36, 12, 11, 37, 29, 30, 12, 13, 31, 12, 31, 30, 36, 13, 12, 37, 30, 31, 13, 14, 32, 13, 32, 31, 36, 14, 13, 37, 31, 32, 14, 15, 33, 14, 33, 32, 36, 15, 14, 37, 32, 33, 15, 16, 34, 15, 34, 33, 36, 16, 15, 37, 33, 34, 16, 17, 35, 16, 35, 34, 36, 17, 16, 37, 34, 35, 17, 0, 18, 17, 18, 35, 36, 0, 17, 37, 35, 18]
+        point3f[] points = [(0.04200, 0.00000, 0.00000), (0.03947, 0.01436, 0.00000), (0.03217, 0.02700, 0.00000), (0.02100, 0.03637, 0.00000), (0.00729, 0.04136, 0.00000), (-0.00729, 0.04136, 0.00000), (-0.02100, 0.03637, 0.00000), (-0.03217, 0.02700, 0.00000), (-0.03947, 0.01436, 0.00000), (-0.04200, 0.00000, 0.00000), (-0.03947, -0.01436, 0.00000), (-0.03217, -0.02700, 0.00000), (-0.02100, -0.03637, 0.00000), (-0.00729, -0.04136, 0.00000), (0.00729, -0.04136, 0.00000), (0.02100, -0.03637, 0.00000), (0.03217, -0.02700, 0.00000), (0.03947, -0.01436, 0.00000), (0.04200, 0.00000, 0.07500), (0.03947, 0.01436, 0.07500), (0.03217, 0.02700, 0.07500), (0.02100, 0.03637, 0.07500), (0.00729, 0.04136, 0.07500), (-0.00729, 0.04136, 0.07500), (-0.02100, 0.03637, 0.07500), (-0.03217, 0.02700, 0.07500), (-0.03947, 0.01436, 0.07500), (-0.04200, 0.00000, 0.07500), (-0.03947, -0.01436, 0.07500), (-0.03217, -0.02700, 0.07500), (-0.02100, -0.03637, 0.07500), (-0.00729, -0.04136, 0.07500), (0.00729, -0.04136, 0.07500), (0.02100, -0.03637, 0.07500), (0.03217, -0.02700, 0.07500), (0.03947, -0.01436, 0.07500), (0.00000, 0.00000, 0.00000), (0.00000, 0.00000, 0.07500)]
+        texCoord2f[] primvars:st = [(0.0000, 0.0000), (0.0556, 0.0000), (0.1111, 0.0000), (0.1667, 0.0000), (0.2222, 0.0000), (0.2778, 0.0000), (0.3333, 0.0000), (0.3889, 0.0000), (0.4444, 0.0000), (0.5000, 0.0000), (0.5556, 0.0000), (0.6111, 0.0000), (0.6667, 0.0000), (0.7222, 0.0000), (0.7778, 0.0000), (0.8333, 0.0000), (0.8889, 0.0000), (0.9444, 0.0000), (0.0000, 1.0000), (0.0556, 1.0000), (0.1111, 1.0000), (0.1667, 1.0000), (0.2222, 1.0000), (0.2778, 1.0000), (0.3333, 1.0000), (0.3889, 1.0000), (0.4444, 1.0000), (0.5000, 1.0000), (0.5556, 1.0000), (0.6111, 1.0000), (0.6667, 1.0000), (0.7222, 1.0000), (0.7778, 1.0000), (0.8333, 1.0000), (0.8889, 1.0000), (0.9444, 1.0000), (0.5000, 0.5000), (0.5000, 0.5000)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+    }
+
+    def Scope "Looks"
+    {
+        def Material "PreviewMaterial"
+        {
+            token outputs:surface.connect = </paper_crumpled_ball/Looks/PreviewMaterial/PBRShader.outputs:surface>
+
+            def Shader "PBRShader"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor.connect = </paper_crumpled_ball/Looks/PreviewMaterial/DiffuseTexture.outputs:rgb>
+                float inputs:roughness = 0.45
+                float inputs:metallic = 0.05
+                token outputs:surface
+            }
+
+            def Shader "DiffuseTexture"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @./paper_crumpled_ball_tex.png@
+                token inputs:sourceColorSpace = "sRGB"
+                float2 inputs:st.connect = </paper_crumpled_ball/Looks/PreviewMaterial/PrimvarReader.outputs:result>
+                float3 outputs:rgb
+            }
+            def Shader "PrimvarReader"
+            {
+                uniform token info:id = "UsdPrimvarReader_float2"
+                string inputs:varname = "st"
+                float2 outputs:result
+            }
+        }
+    }
+}

@@ -1,0 +1,362 @@
+[
+  {
+    "id": "litter_00",
+    "mocap_name": "litter_00_cardboard_box_scrap",
+    "mesh": "cardboard_box_scrap",
+    "category": "RECYCLABLE",
+    "x": 5.471,
+    "y": -7.482,
+    "z": 0.005
+  },
+  {
+    "id": "litter_01",
+    "mocap_name": "litter_01_metal_soda_can",
+    "mesh": "metal_soda_can",
+    "category": "RECYCLABLE",
+    "x": 16.917,
+    "y": -15.902,
+    "z": 0.005
+  },
+  {
+    "id": "litter_02",
+    "mocap_name": "litter_02_battery_cell_pack",
+    "mesh": "battery_cell_pack",
+    "category": "HAZARDOUS",
+    "x": 24.18,
+    "y": 7.23,
+    "z": 0.005
+  },
+  {
+    "id": "litter_03",
+    "mocap_name": "litter_03_paper_crumpled_ball",
+    "mesh": "paper_crumpled_ball",
+    "category": "NON_RECYCLABLE",
+    "x": 17.516,
+    "y": 14.211,
+    "z": 0.005
+  },
+  {
+    "id": "litter_04",
+    "mocap_name": "litter_04_battery_cell_pack",
+    "mesh": "battery_cell_pack",
+    "category": "HAZARDOUS",
+    "x": 26.024,
+    "y": 25.019,
+    "z": 0.021
+  },
+  {
+    "id": "litter_05",
+    "mocap_name": "litter_05_paper_crumpled_ball",
+    "mesh": "paper_crumpled_ball",
+    "category": "NON_RECYCLABLE",
+    "x": 17.349,
+    "y": 23.227,
+    "z": 0.021
+  },
+  {
+    "id": "litter_06",
+    "mocap_name": "litter_06_paper_crumpled_ball",
+    "mesh": "paper_crumpled_ball",
+    "category": "NON_RECYCLABLE",
+    "x": 16.125,
+    "y": -24.22,
+    "z": 0.005
+  },
+  {
+    "id": "litter_07",
+    "mocap_name": "litter_07_plastic_water_bottle",
+    "mesh": "plastic_water_bottle",
+    "category": "RECYCLABLE",
+    "x": -5.561,
+    "y": -36.027,
+    "z": 0.005
+  },
+  {
+    "id": "litter_08",
+    "mocap_name": "litter_08_paper_crumpled_ball",
+    "mesh": "paper_crumpled_ball",
+    "category": "NON_RECYCLABLE",
+    "x": 26.983,
+    "y": -17.722,
+    "z": 0.005
+  },
+  {
+    "id": "litter_09",
+    "mocap_name": "litter_09_metal_soda_can",
+    "mesh": "metal_soda_can",
+    "category": "RECYCLABLE",
+    "x": 34.681,
+    "y": 6.742,
+    "z": 0.005
+  },
+  {
+    "id": "litter_10",
+    "mocap_name": "litter_10_plastic_water_bottle",
+    "mesh": "plastic_water_bottle",
+    "category": "RECYCLABLE",
+    "x": -34.083,
+    "y": -0.19,
+    "z": 0.021
+  },
+  {
+    "id": "litter_11",
+    "mocap_name": "litter_11_battery_cell_pack",
+    "mesh": "battery_cell_pack",
+    "category": "HAZARDOUS",
+    "x": -35.501,
+    "y": -16.513,
+    "z": 0.021
+  },
+  {
+    "id": "litter_12",
+    "mocap_name": "litter_12_plastic_water_bottle",
+    "mesh": "plastic_water_bottle",
+    "category": "RECYCLABLE",
+    "x": 5.248,
+    "y": 1.524,
+    "z": 0.021
+  },
+  {
+    "id": "litter_13",
+    "mocap_name": "litter_13_battery_cell_pack",
+    "mesh": "battery_cell_pack",
+    "category": "HAZARDOUS",
+    "x": 13.937,
+    "y": -10.823,
+    "z": 0.021
+  },
+  {
+    "id": "litter_14",
+    "mocap_name": "litter_14_metal_soda_can",
+    "mesh": "metal_soda_can",
+    "category": "RECYCLABLE",
+    "x": 26.982,
+    "y": 3.918,
+    "z": 0.021
+  },
+  {
+    "id": "litter_15",
+    "mocap_name": "litter_15_paper_crumpled_ball",
+    "mesh": "paper_crumpled_ball",
+    "category": "NON_RECYCLABLE",
+    "x": 18.196,
+    "y": 8.4,
+    "z": 0.005
+  },
+  {
+    "id": "litter_16",
+    "mocap_name": "litter_16_cardboard_box_scrap",
+    "mesh": "cardboard_box_scrap",
+    "category": "RECYCLABLE",
+    "x": 26.935,
+    "y": 20.633,
+    "z": 0.021
+  },
+  {
+    "id": "litter_17",
+    "mocap_name": "litter_17_paper_crumpled_ball",
+    "mesh": "paper_crumpled_ball",
+    "category": "NON_RECYCLABLE",
+    "x": 7.58,
+    "y": 17.834,
+    "z": 0.021
+  },
+  {
+    "id": "litter_18",
+    "mocap_name": "litter_18_paper_crumpled_ball",
+    "mesh": "paper_crumpled_ball",
+    "category": "NON_RECYCLABLE",
+    "x": 21.729,
+    "y": -25.749,
+    "z": 0.005
+  },
+  {
+    "id": "litter_19",
+    "mocap_name": "litter_19_glass_jar_bottle",
+    "mesh": "glass_jar_bottle",
+    "category": "RECYCLABLE",
+    "x": -5.975,
+    "y": -40.673,
+    "z": 0.005
+  },
+  {
+    "id": "litter_20",
+    "mocap_name": "litter_20_paper_crumpled_ball",
+    "mesh": "paper_crumpled_ball",
+    "category": "NON_RECYCLABLE",
+    "x": 31.019,
+    "y": -13.136,
+    "z": 0.005
+  },
+  {
+    "id": "litter_21",
+    "mocap_name": "litter_21_battery_cell_pack",
+    "mesh": "battery_cell_pack",
+    "category": "HAZARDOUS",
+    "x": 32.7,
+    "y": 12.964,
+    "z": 0.005
+  },
+  {
+    "id": "litter_22",
+    "mocap_name": "litter_22_battery_cell_pack",
+    "mesh": "battery_cell_pack",
+    "category": "HAZARDOUS",
+    "x": -34.171,
+    "y": 13.415,
+    "z": 0.005
+  },
+  {
+    "id": "litter_23",
+    "mocap_name": "litter_23_paper_crumpled_ball",
+    "mesh": "paper_crumpled_ball",
+    "category": "NON_RECYCLABLE",
+    "x": -34.054,
+    "y": -7.303,
+    "z": 0.021
+  },
+  {
+    "id": "litter_24",
+    "mocap_name": "litter_24_cardboard_box_scrap",
+    "mesh": "cardboard_box_scrap",
+    "category": "RECYCLABLE",
+    "x": 3.303,
+    "y": -2.036,
+    "z": 0.005
+  },
+  {
+    "id": "litter_25",
+    "mocap_name": "litter_25_metal_soda_can",
+    "mesh": "metal_soda_can",
+    "category": "RECYCLABLE",
+    "x": 18.555,
+    "y": -9.786,
+    "z": 0.005
+  },
+  {
+    "id": "litter_26",
+    "mocap_name": "litter_26_glass_jar_bottle",
+    "mesh": "glass_jar_bottle",
+    "category": "RECYCLABLE",
+    "x": 23.472,
+    "y": -0.477,
+    "z": 0.005
+  },
+  {
+    "id": "litter_27",
+    "mocap_name": "litter_27_plastic_water_bottle",
+    "mesh": "plastic_water_bottle",
+    "category": "RECYCLABLE",
+    "x": 14.452,
+    "y": 16.757,
+    "z": 0.021
+  },
+  {
+    "id": "litter_28",
+    "mocap_name": "litter_28_glass_jar_bottle",
+    "mesh": "glass_jar_bottle",
+    "category": "RECYCLABLE",
+    "x": 31.053,
+    "y": 29.676,
+    "z": 0.005
+  },
+  {
+    "id": "litter_29",
+    "mocap_name": "litter_29_paper_crumpled_ball",
+    "mesh": "paper_crumpled_ball",
+    "category": "NON_RECYCLABLE",
+    "x": 12.036,
+    "y": 25.138,
+    "z": 0.021
+  },
+  {
+    "id": "litter_30",
+    "mocap_name": "litter_30_battery_cell_pack",
+    "mesh": "battery_cell_pack",
+    "category": "HAZARDOUS",
+    "x": 11.351,
+    "y": -22.646,
+    "z": 0.005
+  },
+  {
+    "id": "litter_31",
+    "mocap_name": "litter_31_cardboard_box_scrap",
+    "mesh": "cardboard_box_scrap",
+    "category": "RECYCLABLE",
+    "x": -2.931,
+    "y": -33.318,
+    "z": 0.005
+  },
+  {
+    "id": "litter_32",
+    "mocap_name": "litter_32_glass_jar_bottle",
+    "mesh": "glass_jar_bottle",
+    "category": "RECYCLABLE",
+    "x": 35.995,
+    "y": -22.597,
+    "z": 0.005
+  },
+  {
+    "id": "litter_33",
+    "mocap_name": "litter_33_battery_cell_pack",
+    "mesh": "battery_cell_pack",
+    "category": "HAZARDOUS",
+    "x": 25.883,
+    "y": 7.931,
+    "z": 0.005
+  },
+  {
+    "id": "litter_34",
+    "mocap_name": "litter_34_paper_crumpled_ball",
+    "mesh": "paper_crumpled_ball",
+    "category": "NON_RECYCLABLE",
+    "x": -38.057,
+    "y": 6.696,
+    "z": 0.005
+  },
+  {
+    "id": "litter_35",
+    "mocap_name": "litter_35_battery_cell_pack",
+    "mesh": "battery_cell_pack",
+    "category": "HAZARDOUS",
+    "x": -37.64,
+    "y": -16.235,
+    "z": 0.021
+  },
+  {
+    "id": "litter_36",
+    "mocap_name": "litter_36_paper_crumpled_ball",
+    "mesh": "paper_crumpled_ball",
+    "category": "NON_RECYCLABLE",
+    "x": 2.923,
+    "y": -5.553,
+    "z": 0.021
+  },
+  {
+    "id": "litter_37",
+    "mocap_name": "litter_37_battery_cell_pack",
+    "mesh": "battery_cell_pack",
+    "category": "HAZARDOUS",
+    "x": 9.533,
+    "y": -7.372,
+    "z": 0.021
+  },
+  {
+    "id": "litter_38",
+    "mocap_name": "litter_38_battery_cell_pack",
+    "mesh": "battery_cell_pack",
+    "category": "HAZARDOUS",
+    "x": 24.997,
+    "y": -3.093,
+    "z": 0.005
+  },
+  {
+    "id": "litter_39",
+    "mocap_name": "litter_39_battery_cell_pack",
+    "mesh": "battery_cell_pack",
+    "category": "HAZARDOUS",
+    "x": 19.82,
+    "y": 12.282,
+    "z": 0.005
+  }
+]

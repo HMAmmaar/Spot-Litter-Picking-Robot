@@ -1,0 +1,6 @@
+# Material for plastic_water_bottle
+newmtl plastic_water_bottle_mat
+Kd 0.1800 0.4500 0.9200
+Ks 0.2000 0.2000 0.2000
+Ns 32.0
+map_Kd plastic_water_bottle_tex.png

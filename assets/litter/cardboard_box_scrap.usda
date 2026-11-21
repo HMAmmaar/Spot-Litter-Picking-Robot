@@ -1,0 +1,64 @@
+#usda 1.0
+(
+    defaultPrim = "cardboard_box_scrap"
+    metersPerUnit = 1.0
+    upAxis = "Z"
+)
+
+def Xform "cardboard_box_scrap" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsCollisionAPI", "PhysicsMassAPI", " PhysicsMeshCollisionAPI"]
+    customData = {
+        string semantic_label = "cardboard"
+    }
+)
+{
+    float physics:mass = 0.0400
+    bool physics:rigidBodyEnabled = true
+    uniform token physics:approximation = "convexHull"
+
+    def Mesh "VisualMesh" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </cardboard_box_scrap/Looks/PreviewMaterial>
+        int[] faceVertexCounts = [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]
+        int[] faceVertexIndices = [0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7]
+        point3f[] points = [(-0.07000, -0.05500, 0.00000), (0.07000, -0.05500, 0.00000), (0.07000, 0.05500, 0.00000), (-0.07000, 0.05500, 0.00000), (-0.07000, -0.05500, 0.05500), (0.07000, -0.05500, 0.05500), (0.07000, 0.05500, 0.05500), (-0.07000, 0.05500, 0.05500)]
+        texCoord2f[] primvars:st = [(0.0000, 0.0000), (1.0000, 0.0000), (1.0000, 1.0000), (0.0000, 1.0000), (0.0000, 1.0000), (1.0000, 1.0000), (1.0000, 0.0000), (0.0000, 0.0000)] (
+            interpolation = "vertex"
+        )
+        uniform token subdivisionScheme = "none"
+    }
+
+    def Scope "Looks"
+    {
+        def Material "PreviewMaterial"
+        {
+            token outputs:surface.connect = </cardboard_box_scrap/Looks/PreviewMaterial/PBRShader.outputs:surface>
+
+            def Shader "PBRShader"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor.connect = </cardboard_box_scrap/Looks/PreviewMaterial/DiffuseTexture.outputs:rgb>
+                float inputs:roughness = 0.45
+                float inputs:metallic = 0.05
+                token outputs:surface
+            }
+
+            def Shader "DiffuseTexture"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @./cardboard_box_scrap_tex.png@
+                token inputs:sourceColorSpace = "sRGB"
+                float2 inputs:st.connect = </cardboard_box_scrap/Looks/PreviewMaterial/PrimvarReader.outputs:result>
+                float3 outputs:rgb
+            }
+            def Shader "PrimvarReader"
+            {
+                uniform token info:id = "UsdPrimvarReader_float2"
+                string inputs:varname = "st"
+                float2 outputs:result
+            }
+        }
+    }
+}

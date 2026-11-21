@@ -1,0 +1,6 @@
+# Material for metal_soda_can
+newmtl metal_soda_can_mat
+Kd 0.8500 0.1800 0.2200
+Ks 0.2000 0.2000 0.2000
+Ns 32.0
+map_Kd metal_soda_can_tex.png
