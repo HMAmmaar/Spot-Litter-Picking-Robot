@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import math
 import random
+import xml.etree.ElementTree as ET
 from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -43,6 +44,7 @@ from spot_config import (
     INTER_ROBOT_RADIUS_M,
     LAKE_BUFFER_M,
     NUM_ROBOTS,
+    OSM_HIGHAMS_PARK_PATH,
     PARK_BINS_JSON,
     PARK_LITTER_JSON,
     PARK_OBSTACLES_JSON,
@@ -651,6 +653,146 @@ class ParkObstacleMap:
                 return False
         return True
 
+    def has_optical_line_of_sight(self, a: Point2D, b: Point2D) -> bool:
+        """
+        Physical camera line-of-sight occlusion check between camera `a` and target `b`.
+        Returns False if any solid visual obstacle (building, playground structure,
+        bin hub/fence box, or tree trunk) blocks the ray. Flat grass & water do not
+        occlude optical line-of-sight.
+        """
+        ax, ay = a
+        bx, by = b
+        dist = math.hypot(bx - ax, by - ay)
+        if dist <= 0.65:
+            return True
+
+        min_x, max_x = min(ax, bx) - 1.5, max(ax, bx) + 1.5
+        min_y, max_y = min(ay, by) - 1.5, max(ay, by) + 1.5
+
+        # 1. Tree trunks & large circular props
+        for co in self.circles:
+            cx, cy = float(co["x"]), float(co["y"])
+            if cx < min_x or cx > max_x or cy < min_y or cy > max_y:
+                continue
+            rad = float(co.get("radius", 0.35))
+            occ_r = max(0.22, rad * 0.65)
+            d, px, py = closest_point_on_segment((cx, cy), a, b)
+            if d < occ_r:
+                if math.hypot(px - bx, py - by) > 0.35 and math.hypot(px - ax, py - ay) > 0.35:
+                    return False
+
+        # 2. Solid boxes (bin hubs, benches, fences)
+        steps = max(3, int(math.ceil(dist / 0.85)))
+        for bo in self.boxes:
+            ox, oy = float(bo["x"]), float(bo["y"])
+            hx, hy = float(bo["half_x"]), float(bo["half_y"])
+            rad_bb = math.hypot(hx, hy) + 0.1
+            if ox + rad_bb < min_x or ox - rad_bb > max_x or oy + rad_bb < min_y or oy - rad_bb > max_y:
+                continue
+            yaw = float(bo["yaw"])
+            for k in range(1, steps):
+                t = k / steps
+                sx = ax + t * (bx - ax)
+                sy = ay + t * (by - ay)
+                if point_in_obb((sx, sy), ox, oy, hx, hy, yaw, margin=0.05):
+                    return False
+
+        # 3. Buildings & solid fenced polygons (e.g., Humphry's Cafe)
+        for po in self.polygons:
+            if po.get("type") not in ("building", "playground", "fence"):
+                continue
+            poly = po["polygon"]
+            for k in range(1, steps):
+                t = k / steps
+                sx = ax + t * (bx - ax)
+                sy = ay + t * (by - ay)
+                if point_in_polygon((sx, sy), poly):
+                    return False
+
+        return True
+
+    def generate_distributed_patrol_routes(
+        self,
+        num_robots: int,
+        spawn_specs: Sequence[Tuple[str, Tuple[float, float, float], float]],
+        footpaths: Sequence[Sequence[Point2D]] = (),
+    ) -> List[List[Point2D]]:
+        """
+        Generates `num_robots` spatially partitioned, non-overlapping patrol routes
+        combining real OSM footpaths, lakeside promenade points, and open meadow /
+        woodland sweep waypoints so all N >= 5 robots spread across Highams Park
+        and sweep their camera FOVs without bunching up.
+        """
+        candidates: List[Point2D] = []
+        for path in footpaths:
+            for pt in path[::2]:
+                wx, wy = float(pt[0]), float(pt[1])
+                if -95.0 <= wx <= 255.0 and -365.0 <= wy <= 90.0:
+                    if not self.is_point_blocked(wx, wy, robot_radius=0.85, lake_buffer=2.2):
+                        if self.world_to_grid(wx, wy) in self.reachable:
+                            candidates.append((wx, wy))
+
+        if self.reachable:
+            for ix, iy in sorted(self.reachable)[::7]:
+                wx, wy = self.grid_to_world(ix, iy)
+                if -95.0 <= wx <= 250.0 and -365.0 <= wy <= 90.0:
+                    if not self.is_point_blocked(wx, wy, robot_radius=0.85, lake_buffer=2.2):
+                        candidates.append((wx, wy))
+
+        spaced: List[Point2D] = []
+        for pt in candidates:
+            if all(math.hypot(pt[0] - q[0], pt[1] - q[1]) >= 14.0 for q in spaced):
+                spaced.append(pt)
+
+        if not spaced:
+            spaced = [
+                (20.0, -325.0), (-55.0, -295.0), (55.0, -225.0),
+                (130.0, -140.0), (205.0, -120.0), (90.0, 25.0),
+            ]
+
+        cx = sum(p[0] for p in spaced) / len(spaced)
+        cy = sum(p[1] for p in spaced) / len(spaced)
+
+        anchors: List[Point2D] = []
+        if len(spawn_specs) >= num_robots:
+            anchors = [(s[1][0], s[1][1]) for s in spawn_specs[:num_robots]]
+        else:
+            for i in range(num_robots):
+                ang = (2.0 * math.pi * i) / max(1, num_robots)
+                anchors.append((cx + 85.0 * math.cos(ang), cy + 100.0 * math.sin(ang)))
+
+        sector_pts: List[List[Point2D]] = [[] for _ in range(num_robots)]
+        for pt in spaced:
+            owner = min(
+                range(num_robots),
+                key=lambda idx: math.hypot(pt[0] - anchors[idx][0], pt[1] - anchors[idx][1]),
+            )
+            sector_pts[owner].append(pt)
+
+        routes: List[List[Point2D]] = []
+        for idx in range(num_robots):
+            pts = sector_pts[idx]
+            if len(pts) < 4:
+                pts = sorted(
+                    spaced,
+                    key=lambda p: math.hypot(p[0] - anchors[idx][0], p[1] - anchors[idx][1]),
+                )[:8]
+            remaining = list(pts)
+            ordered: List[Point2D] = []
+            cur = anchors[idx]
+            max_pts = min(14, len(remaining))
+            while remaining and len(ordered) < max_pts:
+                nxt_i = min(
+                    range(len(remaining)),
+                    key=lambda k: math.hypot(remaining[k][0] - cur[0], remaining[k][1] - cur[1]),
+                )
+                nxt = remaining.pop(nxt_i)
+                ordered.append(nxt)
+                cur = nxt
+            routes.append(ordered)
+
+        return routes
+
     def resolve_hard_collisions(
         self,
         cand_x: float,
@@ -1143,6 +1285,77 @@ def attach_dynamic_litter_pool(
     return added
 
 
+def load_osm_footpaths(
+    osm_path: Path = OSM_HIGHAMS_PARK_PATH,
+    heightfield_meta_path: Path = PARK_HEIGHTFIELD_JSON,
+    park_boundary_polygons: Optional[Sequence[Sequence[Sequence[float]]]] = None,
+) -> List[List[Point2D]]:
+    """
+    Parses real OSM footpath / trail polylines from `mapping data/highams_park.osm`
+    using the exact `center_lat`/`center_lon` projection from `park_heightfield.json`,
+    clipped to Highams Park's perimeter. Used both for `PATROL_PARK` waypoint routing
+    and rendering footpaths on the live dashboard tactical minimap.
+    """
+    if not osm_path.exists() or not heightfield_meta_path.exists():
+        return []
+    try:
+        meta = json.loads(heightfield_meta_path.read_text(encoding="utf-8"))
+        center_lat = float(meta["center_lat"])
+        center_lon = float(meta["center_lon"])
+        xmin, xmax = float(meta.get("xmin", -315.0)), float(meta.get("xmax", 315.0))
+        ymin, ymax = float(meta.get("ymin", -502.0)), float(meta.get("ymax", 502.0))
+    except Exception:
+        return []
+
+    m_per_deg_lat = 111320.0
+    m_per_deg_lon = 111320.0 * math.cos(math.radians(center_lat))
+
+    try:
+        tree = ET.parse(str(osm_path))
+        root = tree.getroot()
+    except Exception:
+        return []
+
+    nodes: Dict[str, Point2D] = {}
+    for elem in root.findall("node"):
+        nid = elem.attrib.get("id")
+        if not nid:
+            continue
+        lat = float(elem.attrib["lat"])
+        lon = float(elem.attrib["lon"])
+        wx = (lon - center_lon) * m_per_deg_lon
+        wy = (lat - center_lat) * m_per_deg_lat
+        nodes[nid] = (round(wx, 2), round(wy, 2))
+
+    path_types = {"footway", "path", "bridleway", "cycleway", "track", "pedestrian", "steps"}
+    footpaths: List[List[Point2D]] = []
+    for way in root.findall("way"):
+        tags = {t.attrib.get("k", ""): t.attrib.get("v", "") for t in way.findall("tag")}
+        hw = tags.get("highway", "")
+        if hw not in path_types or tags.get("footway") == "crossing":
+            continue
+        pts: List[Point2D] = []
+        for nd in way.findall("nd"):
+            ref = nd.attrib.get("ref")
+            if ref in nodes:
+                wx, wy = nodes[ref]
+                if xmin <= wx <= xmax and ymin <= wy <= ymax:
+                    pts.append((wx, wy))
+        if len(pts) < 2:
+            continue
+        if park_boundary_polygons:
+            inside_any = any(
+                point_in_polygon(p, poly)
+                for p in pts
+                for poly in park_boundary_polygons
+            )
+            if not inside_any:
+                continue
+        footpaths.append(pts)
+
+    return footpaths
+
+
 def build_mujoco_fleet_scene(
     num_robots: int = NUM_ROBOTS,
     park_xml: Path = PARK_XML_PATH,
@@ -1175,6 +1388,14 @@ def build_mujoco_fleet_scene(
     park_spec.visual.map.zfar = 12.0
 
     # Attach Spot Rest & Charging Bay behind Humphry's Cafe + dynamic litter pool + park crowd
+    obstacle_map.footpaths = load_osm_footpaths(
+        park_boundary_polygons=obstacle_map.park_boundary_polygons
+    )
+    obstacle_map.patrol_routes = obstacle_map.generate_distributed_patrol_routes(
+        num_robots=num_robots,
+        spawn_specs=spawn_specs,
+        footpaths=obstacle_map.footpaths,
+    )
     obstacle_map.cafe_rest_slots = attach_cafe_rest_bay(park_spec, num_robots)
     attach_dynamic_litter_pool(park_spec, items_list, pool_size=DYNAMIC_LITTER_POOL_SIZE)
     obstacle_map.pedestrian_specs = attach_pedestrian_crowd_to_spec(park_spec, obstacle_map)

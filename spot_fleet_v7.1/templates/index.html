@@ -264,10 +264,128 @@
       border-color: rgba(13, 202, 240, 0.4);
     }
 
-    .state-VISION_CLASSIFY_CLOSEUP {
+    .state-VISION_CLASSIFY_CLOSEUP, .state-INSPECT_TRASH {
       background: rgba(168, 85, 247, 0.22);
       color: #d8b4fe;
       border-color: rgba(168, 85, 247, 0.55);
+    }
+
+    .state-PATROL_PARK {
+      background: rgba(56, 189, 248, 0.16);
+      color: #7dd3fc;
+      border-color: rgba(56, 189, 248, 0.45);
+    }
+
+    .state-RETURN_TO_CAFE, .state-RESTING_AT_CAFE {
+      background: rgba(245, 158, 11, 0.16);
+      color: #fcd34d;
+      border-color: rgba(245, 158, 11, 0.45);
+    }
+
+    .minimap-panel {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 20px;
+      margin-bottom: 22px;
+    }
+
+    .minimap-wrap {
+      position: relative;
+      width: 100%;
+      height: 410px;
+      background: #070b12;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+
+    #fleet-minimap {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    .minimap-legend {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-top: 12px;
+      font-size: 0.78rem;
+      color: var(--text-dim);
+    }
+
+    .legend-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: "JetBrains Mono", monospace;
+    }
+
+    .legend-swatch {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+
+    .legend-diamond {
+      width: 9px;
+      height: 9px;
+      transform: rotate(45deg);
+      display: inline-block;
+    }
+
+    .map-toggle {
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      color: var(--text-main);
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.76rem;
+    }
+
+    .bbox-overlay {
+      position: absolute;
+      display: none;
+      border: 2px solid #22c55e;
+      box-shadow: 0 0 10px rgba(34, 197, 94, 0.55);
+      pointer-events: none;
+      border-radius: 3px;
+    }
+
+    .bbox-label {
+      position: absolute;
+      top: -20px;
+      left: -2px;
+      background: rgba(11, 15, 23, 0.9);
+      color: #86efac;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.66rem;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 3px;
+      white-space: nowrap;
+      border: 1px solid rgba(34, 197, 94, 0.6);
+    }
+
+    .robot-color-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      display: inline-block;
+      margin-right: 7px;
+      vertical-align: middle;
     }
 
     .state-PICKUP_GRASP, .state-DROP_IN_BIN {
@@ -377,7 +495,7 @@
     <div class="header-metrics">
       <div class="metric-pill"><span>Sim Time:</span><strong id="sim-time">0.0s</strong></div>
       <div class="metric-pill"><span>Next Gemma-2 Strategy:</span><strong id="next-strat">30.0s</strong></div>
-      <div class="metric-pill"><span>Free Litter:</span><strong id="free-trash">0</strong></div>
+      <div class="metric-pill"><span>Discovered Active:</span><strong id="free-trash">0</strong></div>
       <div class="metric-pill"><span>Total Sorted:</span><strong id="total-binned">0</strong></div>
       <div class="metric-pill"><span>Cafe Rest:</span><strong id="cafe-rest">0</strong></div>
       <div class="metric-pill"><span>Visitors / Drops:</span><strong id="ped-stats">0 / 0</strong></div>
@@ -387,6 +505,34 @@
       </div>
     </div>
   </header>
+
+  <section class="minimap-panel">
+    <div class="panel-header">
+      <h2>
+        Live Tactical Fleet Map &amp; Fog-of-War Optical Discovery Radar
+        <span class="model-tag" id="map-fow-tag">FOG-OF-WAR: 0 DISCOVERED</span>
+      </h2>
+      <div class="legend-group">
+        <label class="map-toggle"><input type="checkbox" id="toggle-fov" checked /> FOV Cones (&plusmn;45&deg; / 15m)</label>
+        <label class="map-toggle"><input type="checkbox" id="toggle-vectors" checked /> Assignment Vectors</label>
+        <label class="map-toggle"><input type="checkbox" id="toggle-peds" checked /> Visitors</label>
+      </div>
+    </div>
+    <div class="minimap-wrap">
+      <canvas id="fleet-minimap"></canvas>
+    </div>
+    <div class="minimap-legend">
+      <div class="legend-group">
+        <span class="legend-item"><span class="legend-diamond" style="background:#f59e0b;"></span>Unverified Pin (Stage 1)</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:#38bdf8;"></span>Recyclable (Verified)</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:#fb923c;"></span>Non-Recyclable (Verified)</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:#ef4444;"></span>Hazardous (Verified)</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:#22c55e; border-radius:2px;"></span>Sorting Bins</span>
+        <span class="legend-item"><span class="legend-swatch" style="background:#0dcaf0; border-radius:2px;"></span>Cafe Rest Bay</span>
+      </div>
+      <div class="legend-group" id="robot-legend-chips"></div>
+    </div>
+  </section>
 
   <section class="strategy-panel">
     <div class="panel-header">
@@ -406,6 +552,22 @@
 
   <script>
     let renderedRobotIds = [];
+    let mapGeometry = null;
+    let mapViewBounds = { xmin: -240, xmax: 295, ymin: -420, ymax: 145 };
+    let latestPayload = null;
+
+    const DEFAULT_COLORS = [
+      "#00e5ff", "#ff9f1c", "#a855f7", "#22c55e", "#f43f5e",
+      "#38bdf8", "#facc15", "#fb7185", "#34d399", "#c084fc",
+      "#fb923c", "#2dd4bf"
+    ];
+
+    function robotColor(rid, idx, rObj) {
+      if (rObj && rObj.color) return rObj.color;
+      if (idx < DEFAULT_COLORS.length) return DEFAULT_COLORS[idx];
+      const hue = (idx * 137.508) % 360;
+      return `hsl(${hue}, 85%, 60%)`;
+    }
 
     const ZONE_ORDER = [
       "ZONE_CENTER",
@@ -415,20 +577,343 @@
       "ZONE_SE"
     ];
 
-    function buildRobotCardHtml(rid) {
+    function computeMapViewBounds(geom) {
+      let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
+      const includePt = (pt) => {
+        if (!pt || pt.length < 2) return;
+        if (pt[0] < xmin) xmin = pt[0];
+        if (pt[0] > xmax) xmax = pt[0];
+        if (pt[1] < ymin) ymin = pt[1];
+        if (pt[1] > ymax) ymax = pt[1];
+      };
+      (geom.park_boundary_polygons || []).forEach(poly => poly.forEach(includePt));
+      (geom.lake_polygons || []).forEach(poly => poly.forEach(includePt));
+      (geom.bins || []).forEach(b => includePt([b.x, b.y]));
+      if (geom.cafe_rest_bay) includePt([geom.cafe_rest_bay.x, geom.cafe_rest_bay.y]);
+
+      if (!Number.isFinite(xmin) || xmax - xmin < 10) {
+        const wb = geom.world_bounds || { xmin: -315, xmax: 315, ymin: -502, ymax: 502 };
+        return { xmin: wb.xmin, xmax: wb.xmax, ymin: wb.ymin, ymax: wb.ymax };
+      }
+      // Focus tightly around the active park + lake + cafe (crop empty extreme north tail if > 240m)
+      ymax = Math.min(ymax, 165);
+      ymin = Math.max(ymin, -475);
+      const padX = (xmax - xmin) * 0.06;
+      const padY = (ymax - ymin) * 0.06;
+      return { xmin: xmin - padX, xmax: xmax + padX, ymin: ymin - padY, ymax: ymax + padY };
+    }
+
+    async function loadMapGeometry() {
+      try {
+        const resp = await fetch("/map_geometry");
+        if (resp.ok) {
+          mapGeometry = await resp.json();
+          mapViewBounds = computeMapViewBounds(mapGeometry);
+          drawFleetMinimap(latestPayload);
+        }
+      } catch (err) {
+        console.warn("Could not load /map_geometry:", err);
+      }
+    }
+
+    function drawFleetMinimap(data) {
+      const canvas = document.getElementById("fleet-minimap");
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const cw = Math.max(300, Math.floor(rect.width));
+      const ch = Math.max(200, Math.floor(rect.height));
+      if (canvas.width !== cw * dpr || canvas.height !== ch * dpr) {
+        canvas.width = cw * dpr;
+        canvas.height = ch * dpr;
+      }
+      const ctx = canvas.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      // Clear dark radar backdrop
+      ctx.fillStyle = "#070b12";
+      ctx.fillRect(0, 0, cw, ch);
+
+      const b = mapViewBounds;
+      const spanX = Math.max(1, b.xmax - b.xmin);
+      const spanY = Math.max(1, b.ymax - b.ymin);
+      const scale = Math.min((cw - 24) / spanX, (ch - 24) / spanY);
+      const offX = (cw - spanX * scale) * 0.5;
+      const offY = (ch - spanY * scale) * 0.5;
+
+      const toX = (wx) => offX + (wx - b.xmin) * scale;
+      const toY = (wy) => offY + (b.ymax - wy) * scale;
+
+      // Subtle tactical grid
+      ctx.strokeStyle = "rgba(38, 53, 77, 0.28)";
+      ctx.lineWidth = 1;
+      const gridStep = 50;
+      const gx0 = Math.ceil(b.xmin / gridStep) * gridStep;
+      const gy0 = Math.ceil(b.ymin / gridStep) * gridStep;
+      for (let gx = gx0; gx <= b.xmax; gx += gridStep) {
+        const px = toX(gx);
+        ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, ch); ctx.stroke();
+      }
+      for (let gy = gy0; gy <= b.ymax; gy += gridStep) {
+        const py = toY(gy);
+        ctx.beginPath(); ctx.moveTo(0, py); ctx.lineTo(cw, py); ctx.stroke();
+      }
+
+      if (mapGeometry) {
+        // 1. Park Perimeter Polygons
+        (mapGeometry.park_boundary_polygons || []).forEach(poly => {
+          if (poly.length < 3) return;
+          ctx.beginPath();
+          poly.forEach((p, idx) => idx === 0 ? ctx.moveTo(toX(p[0]), toY(p[1])) : ctx.lineTo(toX(p[0]), toY(p[1])));
+          ctx.closePath();
+          ctx.fillStyle = "rgba(16, 185, 129, 0.09)";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(16, 185, 129, 0.42)";
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+        });
+
+        // 2. Highams Park Lake & Stream
+        (mapGeometry.lake_polygons || []).forEach(poly => {
+          if (poly.length < 3) return;
+          ctx.beginPath();
+          poly.forEach((p, idx) => idx === 0 ? ctx.moveTo(toX(p[0]), toY(p[1])) : ctx.lineTo(toX(p[0]), toY(p[1])));
+          ctx.closePath();
+          ctx.fillStyle = "rgba(14, 116, 144, 0.48)";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(56, 189, 248, 0.65)";
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+        });
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.35)";
+        ctx.lineWidth = 1.5;
+        (mapGeometry.stream_segments || []).forEach(seg => {
+          ctx.beginPath();
+          ctx.moveTo(toX(seg[0][0]), toY(seg[0][1]));
+          ctx.lineTo(toX(seg[1][0]), toY(seg[1][1]));
+          ctx.stroke();
+        });
+
+        // 3. Real OSM Footpaths
+        ctx.strokeStyle = "rgba(203, 213, 225, 0.30)";
+        ctx.lineWidth = 1.2;
+        (mapGeometry.footpaths || []).forEach(path => {
+          if (path.length < 2) return;
+          ctx.beginPath();
+          path.forEach((p, idx) => idx === 0 ? ctx.moveTo(toX(p[0]), toY(p[1])) : ctx.lineTo(toX(p[0]), toY(p[1])));
+          ctx.stroke();
+        });
+
+        // 4. Playgrounds & Buildings (Humphry's Cafe)
+        (mapGeometry.playgrounds || []).forEach(pg => {
+          const poly = pg.polygon || [];
+          if (poly.length < 3) return;
+          ctx.beginPath();
+          poly.forEach((p, idx) => idx === 0 ? ctx.moveTo(toX(p[0]), toY(p[1])) : ctx.lineTo(toX(p[0]), toY(p[1])));
+          ctx.closePath();
+          ctx.fillStyle = "rgba(250, 204, 21, 0.14)";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(250, 204, 21, 0.45)";
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        });
+        (mapGeometry.buildings || []).forEach(bld => {
+          const poly = bld.polygon || [];
+          if (poly.length < 3) return;
+          ctx.beginPath();
+          poly.forEach((p, idx) => idx === 0 ? ctx.moveTo(toX(p[0]), toY(p[1])) : ctx.lineTo(toX(p[0]), toY(p[1])));
+          ctx.closePath();
+          ctx.fillStyle = "rgba(226, 232, 240, 0.25)";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(226, 232, 240, 0.7)";
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+        });
+
+        // Cafe Rest Bay marker
+        if (mapGeometry.cafe_rest_bay) {
+          const cx = toX(mapGeometry.cafe_rest_bay.x);
+          const cy = toY(mapGeometry.cafe_rest_bay.y);
+          ctx.fillStyle = "rgba(13, 202, 240, 0.28)";
+          ctx.strokeStyle = "#0dcaf0";
+          ctx.lineWidth = 1.4;
+          ctx.fillRect(cx - 8, cy - 4, 16, 8);
+          ctx.strokeRect(cx - 8, cy - 4, 16, 8);
+          ctx.fillStyle = "#67e8f9";
+          ctx.font = "bold 9px JetBrains Mono, monospace";
+          ctx.fillText("CAFE REST BAY", cx + 11, cy + 3);
+        }
+
+        // 5. Sorting Bins (small hub squares)
+        (mapGeometry.bins || []).forEach(bin => {
+          const bx = toX(bin.x);
+          const by = toY(bin.y);
+          const cat = bin.category;
+          ctx.fillStyle = cat === "RECYCLABLE" ? "#38bdf8" : (cat === "HAZARDOUS" ? "#ef4444" : "#94a3b8");
+          ctx.fillRect(bx - 2.5, by - 2.5, 5, 5);
+        });
+      }
+
+      if (!data) return;
+
+      const showFov = document.getElementById("toggle-fov")?.checked ?? true;
+      const showVectors = document.getElementById("toggle-vectors")?.checked ?? true;
+      const showPeds = document.getElementById("toggle-peds")?.checked ?? true;
+
+      // 6. Optional Live Visitors (families/couples/loners = pale dot, gangs = crimson ring)
+      if (showPeds && Array.isArray(data.pedestrian_points)) {
+        data.pedestrian_points.forEach(p => {
+          const px = toX(p.x);
+          const py = toY(p.y);
+          ctx.beginPath();
+          ctx.arc(px, py, p.type === "gang" ? 3.2 : 2.2, 0, Math.PI * 2);
+          ctx.fillStyle = p.type === "gang" ? "rgba(244, 63, 94, 0.8)" : "rgba(226, 232, 240, 0.45)";
+          ctx.fill();
+        });
+      }
+
+      // 7. STRICT FOG-OF-WAR Discovered Targets (ONLY appear as robots discover them!)
+      const pulse = 0.65 + 0.35 * Math.sin(Date.now() * 0.007);
+      (data.discovered_targets || []).forEach(t => {
+        const tx = toX(t.x);
+        const ty = toY(t.y);
+        if (t.status !== "VERIFIED") {
+          // Stage 1: Pulsing amber diamond "?" for DETECTED_UNVERIFIED
+          ctx.save();
+          ctx.translate(tx, ty);
+          ctx.rotate(Math.PI / 4);
+          ctx.fillStyle = `rgba(245, 158, 11, ${0.75 + 0.25 * pulse})`;
+          ctx.strokeStyle = "#fef3c7";
+          ctx.lineWidth = 1.2;
+          ctx.fillRect(-4.5, -4.5, 9, 9);
+          ctx.strokeRect(-4.5, -4.5, 9, 9);
+          ctx.restore();
+          ctx.fillStyle = "#fde68a";
+          ctx.font = "bold 9px JetBrains Mono, monospace";
+          ctx.fillText("?", tx - 2.5, ty - 7);
+        } else {
+          // Stage 2: Verified class color-coded pin
+          const cat = t.category;
+          const fill = cat === "RECYCLABLE" ? "#38bdf8" : (cat === "HAZARDOUS" ? "#ef4444" : "#fb923c");
+          ctx.beginPath();
+          ctx.arc(tx, ty, 4.8, 0, Math.PI * 2);
+          ctx.fillStyle = fill;
+          ctx.fill();
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+        }
+      });
+
+      // 8. Dynamic N Robots: Live FOV Cones + Assignment Vector Lines + Heading Triangles
+      const robots = data.robots || {};
+      const sortedIds = Object.keys(robots).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
+      sortedIds.forEach((rid, idx) => {
+        const r = robots[rid];
+        if (!r || !r.position) return;
+        const rx = toX(r.position[0]);
+        const ry = toY(r.position[1]);
+        const col = robotColor(rid, idx, r);
+        const yawRad = ((r.yaw_deg || 0) * Math.PI) / 180.0;
+        // Canvas Y is inverted relative to World Y
+        const canvasHeading = -yawRad;
+
+        // 8a. Live Camera FOV Cone (+/-45 deg, 15m)
+        if (showFov && r.task_state !== "RESTING_AT_CAFE") {
+          const fovR = Math.max(14, (r.fov_range_m || 15.0) * scale);
+          const halfA = ((r.fov_half_deg || 45.0) * Math.PI) / 180.0;
+          ctx.beginPath();
+          ctx.moveTo(rx, ry);
+          ctx.arc(rx, ry, fovR, canvasHeading - halfA, canvasHeading + halfA);
+          ctx.closePath();
+          ctx.fillStyle = col + "22";
+          ctx.fill();
+          ctx.strokeStyle = col + "66";
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+
+        // 8b. Live Assignment Vector Line (Robot -> Target Pin / Sorting Bin / Patrol WP / Cafe)
+        if (showVectors && r.vector_target) {
+          const vt = r.vector_target;
+          const vx = toX(vt.x);
+          const vy = toY(vt.y);
+          ctx.save();
+          ctx.beginPath();
+          ctx.moveTo(rx, ry);
+          ctx.lineTo(vx, vy);
+          if (vt.kind === "PATROL") {
+            ctx.setLineDash([3, 5]);
+            ctx.strokeStyle = col + "55";
+            ctx.lineWidth = 1.1;
+          } else if (vt.kind === "CAFE_REST") {
+            ctx.setLineDash([5, 4]);
+            ctx.strokeStyle = "rgba(13, 202, 240, 0.7)";
+            ctx.lineWidth = 1.5;
+          } else if (vt.kind === "BIN") {
+            ctx.setLineDash([6, 3]);
+            ctx.strokeStyle = "#10b981";
+            ctx.lineWidth = 2.0;
+          } else {
+            // Active trash assignment vector (APPROACH_TRASH / INSPECT_TRASH)
+            ctx.setLineDash([]);
+            ctx.strokeStyle = col;
+            ctx.lineWidth = 2.2;
+          }
+          ctx.stroke();
+          // Small endpoint ring
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          ctx.arc(vx, vy, vt.kind === "PATROL" ? 2.5 : 4.2, 0, Math.PI * 2);
+          ctx.strokeStyle = vt.kind === "BIN" ? "#10b981" : col;
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // 8c. Directional Heading Triangle for Robot
+        ctx.save();
+        ctx.translate(rx, ry);
+        ctx.rotate(canvasHeading);
+        ctx.beginPath();
+        ctx.moveTo(9.5, 0);
+        ctx.lineTo(-6.5, -5.8);
+        ctx.lineTo(-3.8, 0);
+        ctx.lineTo(-6.5, 5.8);
+        ctx.closePath();
+        ctx.fillStyle = col;
+        ctx.fill();
+        ctx.strokeStyle = "#0b0f17";
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+        ctx.restore();
+
+        // Robot ID label
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "bold 10px JetBrains Mono, monospace";
+        ctx.fillText(rid, rx + 9, ry - 6);
+      });
+    }
+
+    function buildRobotCardHtml(rid, idx, rObj) {
+      const col = robotColor(rid, idx, rObj);
       return `
-        <div class="robot-card" id="card-${rid}">
+        <div class="robot-card" id="card-${rid}" style="border-top: 3px solid ${col};">
           <div class="robot-card-header">
-            <span class="robot-title">${rid}</span>
-            <span class="state-badge" id="state-${rid}">IDLE_AWAITING_DISPATCH</span>
+            <span class="robot-title"><span class="robot-color-dot" id="dot-${rid}" style="background:${col};"></span>${rid}</span>
+            <span class="state-badge" id="state-${rid}">PATROL_PARK</span>
           </div>
           <div class="camera-viewport">
             <img id="cam-img-${rid}" alt="${rid} Front Camera" />
+            <div class="bbox-overlay" id="bbox-${rid}">
+              <span class="bbox-label" id="bbox-label-${rid}"></span>
+            </div>
             <div class="camera-placeholder" id="cam-empty-${rid}">
               ${rid} Front Camera<br/>
-              <span style="font-size:0.74rem;">224x224 crop activates on VISION_CLASSIFY_CLOSEUP</span>
+              <span style="font-size:0.74rem;">224x224 crop activates on INSPECT_TRASH (&le;1.8m)</span>
             </div>
-            <span class="camera-overlay-tag" id="cam-tag-${rid}">STANDBY</span>
+            <span class="camera-overlay-tag" id="cam-tag-${rid}">PATROL FOV</span>
           </div>
           <div class="robot-body">
             <div class="kv-row">
@@ -441,27 +926,35 @@
             </div>
             <div class="kv-row">
               <span class="kv-label">Assigned Target:</span>
-              <span class="kv-val" id="target-${rid}">None</span>
+              <span class="kv-val" id="target-${rid}">Patrolling (Fog-of-War)</span>
             </div>
             <div class="kv-row">
               <span class="kv-label">Items Sorted in Bins:</span>
               <span class="kv-val" id="sorted-${rid}">0</span>
             </div>
             <div class="paligemma-box">
-              <div class="paligemma-title">PaliGemma-3B-mix-224 Inspector</div>
-              <div class="paligemma-Output" id="vision-out-${rid}">Awaiting close-range object inspection...</div>
+              <div class="paligemma-title">PaliGemma-3B Inspector (Stage 2 &le; 1.8m)</div>
+              <div class="paligemma-Output" id="vision-out-${rid}">Scanning park — awaiting close-range INSPECT_TRASH...</div>
             </div>
           </div>
         </div>
       `;
     }
 
-    function ensureRobotCards(robotIds) {
+    function ensureRobotCards(robotIds, robotsMap) {
       const sortedIds = [...robotIds].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
       if (sortedIds.join(",") === renderedRobotIds.join(",")) return;
       renderedRobotIds = sortedIds;
       const fleetEl = document.getElementById("fleet-container");
-      fleetEl.innerHTML = sortedIds.map(buildRobotCardHtml).join("");
+      fleetEl.innerHTML = sortedIds.map((rid, idx) => buildRobotCardHtml(rid, idx, robotsMap?.[rid])).join("");
+
+      const legendEl = document.getElementById("robot-legend-chips");
+      if (legendEl) {
+        legendEl.innerHTML = sortedIds.map((rid, idx) => {
+          const col = robotColor(rid, idx, robotsMap?.[rid]);
+          return `<span class="legend-item"><span class="legend-swatch" style="background:${col};"></span>${rid}</span>`;
+        }).join("");
+      }
     }
 
     function initCards() {
@@ -476,16 +969,17 @@
             <div class="bar-fill" id="z-bar-${z}" style="width: 33%; background: var(--accent-cyan);"></div>
           </div>
           <div class="zone-meta">
-            <span id="z-peds-${z}">Pedestrians: 0</span>
-            <span id="z-trash-${z}">Trash Items: 0</span>
+            <span id="z-peds-${z}">Visitors: 0</span>
+            <span id="z-trash-${z}">Discovered: 0</span>
           </div>
         </div>
       `).join("");
 
-      ensureRobotCards(["spot_0", "spot_1", "spot_2", "spot_3", "spot_4"]);
+      ensureRobotCards(["spot_0", "spot_1", "spot_2", "spot_3", "spot_4"], {});
     }
 
     function renderTelemetry(data) {
+      latestPayload = data;
       const connBadge = document.getElementById("conn-badge");
       const connText = document.getElementById("conn-text");
       if (data.connected) {
@@ -500,10 +994,15 @@
       document.getElementById("next-strat").textContent = `${(data.next_strategy_in_s || 0).toFixed(1)}s`;
 
       if (data.fleet_totals) {
-        document.getElementById("free-trash").textContent = data.fleet_totals.remaining_free_trash ?? 0;
-        document.getElementById("total-binned").textContent = data.fleet_totals.total_binned ?? 0;
+        const ft = data.fleet_totals;
+        document.getElementById("free-trash").textContent = ft.discovered_active ?? ft.remaining_free_trash ?? 0;
+        document.getElementById("total-binned").textContent = ft.total_binned ?? 0;
         const cafeEl = document.getElementById("cafe-rest");
-        if (cafeEl) cafeEl.textContent = data.fleet_totals.resting_at_cafe ?? 0;
+        if (cafeEl) cafeEl.textContent = ft.resting_at_cafe ?? 0;
+        const fowTag = document.getElementById("map-fow-tag");
+        if (fowTag) {
+          fowTag.textContent = `FOG-OF-WAR: ${ft.total_discovered ?? 0} DISCOVERED (${ft.discovered_unverified ?? 0} UNVERIFIED | ${ft.discovered_verified ?? 0} VERIFIED)`;
+        }
       }
 
       if (data.pedestrians) {
@@ -545,7 +1044,7 @@
           const tEl = document.getElementById(`z-trash-${z}`);
           const gangSuffix = (st.gang_members ?? 0) > 0 ? ` (Gangs: ${st.gang_members})` : "";
           if (pEl) pEl.textContent = `Visitors: ${st.pedestrians ?? 0}${gangSuffix}`;
-          if (tEl) tEl.textContent = `Trash Items: ${st.trash_items ?? 0}`;
+          if (tEl) tEl.textContent = `Discovered: ${st.trash_items ?? 0}`;
         });
       }
 
@@ -553,10 +1052,10 @@
       const feeds = data.vision_feeds || {};
       const robotIds = Object.keys(robots);
       if (robotIds.length > 0) {
-        ensureRobotCards(robotIds);
+        ensureRobotCards(robotIds, robots);
       }
 
-      renderedRobotIds.forEach(rid => {
+      renderedRobotIds.forEach((rid, idx) => {
         const r = robots[rid];
         if (r) {
           const stateEl = document.getElementById(`state-${rid}`);
@@ -577,6 +1076,10 @@
             const t = r.assigned_target;
             document.getElementById(`target-${rid}`).textContent =
               `${t.id} • ${t.sub_type} (${t.x}, ${t.y})`;
+          } else if (r.task_state === "PATROL_PARK") {
+            document.getElementById(`target-${rid}`).textContent = "Sweeping Sector (PATROL_PARK)";
+          } else if (r.task_state === "RESTING_AT_CAFE" || r.task_state === "RETURN_TO_CAFE") {
+            document.getElementById(`target-${rid}`).textContent = "Humphry's Cafe Rest Bay";
           } else {
             document.getElementById(`target-${rid}`).textContent = "None (Awaiting Dispatch)";
           }
@@ -585,6 +1088,10 @@
         }
 
         const feed = feeds[rid];
+        const bboxEl = document.getElementById(`bbox-${rid}`);
+        const bboxLbl = document.getElementById(`bbox-label-${rid}`);
+        const visionOut = document.getElementById(`vision-out-${rid}`);
+
         if (feed && feed.image_b64) {
           const imgEl = document.getElementById(`cam-img-${rid}`);
           const emptyEl = document.getElementById(`cam-empty-${rid}`);
@@ -594,26 +1101,53 @@
           emptyEl.style.display = "none";
 
           if (feed.active_closeup) {
-            tagEl.textContent = "LIVE PALIGEMMA CLOSEUP";
+            tagEl.textContent = "STAGE 2: INSPECT_TRASH (224x224)";
             tagEl.style.color = "#d8b4fe";
           } else if (feed.live_pov) {
-            tagEl.textContent = "LIVE POV CAM";
+            tagEl.textContent = "LIVE POV CAM (±45° FOV)";
             tagEl.style.color = "#6ee7b7";
           } else {
-            tagEl.textContent = `LAST FRAME (${feed.distance_m}m)`;
+            tagEl.textContent = `VERIFIED CROP (${feed.distance_m}m)`;
             tagEl.style.color = "var(--accent-cyan)";
           }
 
-          if (feed.detected_category) {
+          // STRICT STAGE-2 GATE: Only show PaliGemma classification & bounding box AFTER inspection completes!
+          if (feed.inspected === true && feed.detected_category) {
+            const confPct = Math.round((feed.confidence || 0.94) * 100);
             const actionStr = feed.should_pick_up === false ? "AVOID ROCK" : "PICK UP & SORT";
-            document.getElementById(`vision-out-${rid}`).textContent =
-              `${feed.detected_category} (${Math.round((feed.confidence || 0.98) * 100)}%) -> ${actionStr} | ${feed.sub_type}`;
+            const bboxStr = Array.isArray(feed.bbox) ? ` | bbox=[${feed.bbox.map(v => v.toFixed(2)).join(",")}]` : "";
+            visionOut.textContent = `${feed.detected_category} (${confPct}%) -> ${actionStr} | ${feed.sub_type}${bboxStr}`;
+
+            if (bboxEl && Array.isArray(feed.bbox) && feed.bbox.length === 4 && !feed.live_pov) {
+              const [x1, y1, x2, y2] = feed.bbox;
+              bboxEl.style.display = "block";
+              bboxEl.style.left = `${(x1 * 100).toFixed(1)}%`;
+              bboxEl.style.top = `${(y1 * 100).toFixed(1)}%`;
+              bboxEl.style.width = `${((x2 - x1) * 100).toFixed(1)}%`;
+              bboxEl.style.height = `${((y2 - y1) * 100).toFixed(1)}%`;
+              if (bboxLbl) bboxLbl.textContent = `${feed.detected_category} ${confPct}%`;
+            } else if (bboxEl) {
+              bboxEl.style.display = "none";
+            }
+          } else if (feed.status === "INSPECTING") {
+            visionOut.textContent = "INSPECT_TRASH: Analyzing 224x224 ground crop with PaliGemma...";
+            if (bboxEl) bboxEl.style.display = "none";
+          } else {
+            visionOut.textContent = "Scanning park — awaiting close-range INSPECT_TRASH...";
+            if (bboxEl) bboxEl.style.display = "none";
           }
         }
       });
+
+      drawFleetMinimap(data);
     }
 
     initCards();
+    loadMapGeometry();
+    window.addEventListener("resize", () => drawFleetMinimap(latestPayload));
+    ["toggle-fov", "toggle-vectors", "toggle-peds"].forEach(id => {
+      document.getElementById(id)?.addEventListener("change", () => drawFleetMinimap(latestPayload));
+    });
     const evtSource = new EventSource("/events");
     evtSource.onmessage = (event) => {
       try {

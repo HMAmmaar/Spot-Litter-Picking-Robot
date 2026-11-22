@@ -110,6 +110,11 @@ class FleetOrchestrator:
         self.total_backup_calls: int = 0
         self._patrol_rr_idx: int = 0
 
+        # STRICT FOG-OF-WAR FLEET MAP: starts completely EMPTY at launch!
+        # Items ONLY enter `discovered_trash` when physically spotted inside a robot's camera FOV.
+        self.discovered_trash: Dict[str, dict] = {}
+        self.total_discovered_count: int = 0
+
         # Derive lake X centerline dynamically so cross-lake penalty works at any park scale
         lake_xs = [p[0] for poly in obstacle_map.lake_polygons for p in poly]
         self._lake_center_x: float = (
@@ -243,8 +248,10 @@ class FleetOrchestrator:
             self.reset_mission()
 
     def reset_mission(self) -> None:
-        """Reset all robots, park visitors, and litter items back to initial park state."""
+        """Reset all robots, park visitors, Fog-of-War discovery map, and ground-truth scene."""
         self.global_state["active_assignments"].clear()
+        self.discovered_trash.clear()
+        self.total_discovered_count = 0
         self._mission_complete_logged = False
         self._backup_cooldown_s = 0.0
         self.latest_backup_alert = None
@@ -257,6 +264,10 @@ class FleetOrchestrator:
             item["z"] = item["home_z"]
             item["state"] = "POOL_HIDDEN" if item.get("is_dynamic_pool") else "FREE"
             item["inspected_closeup"] = False
+            item["verified_category"] = None
+            item["verified_sub_type"] = None
+            item["verified_confidence"] = None
+            item["verified_bbox"] = None
             self.data.mocap_pos[item["mocap_id"]] = [item["x"], item["y"], item["z"]]
         if self.pedestrians is not None:
             self.pedestrians.reset()
@@ -264,13 +275,30 @@ class FleetOrchestrator:
             ctrl.reset_to_spawn()
         self.data.qvel[:] = 0.0
         mujoco.mj_forward(self.model, self.data)
-        active_cnt = sum(1 for i in self.items if i["state"] != "POOL_HIDDEN")
-        print(f"[FleetOrchestrator] Reset all {len(self.controllers)} Spots and {active_cnt} initial litter items.")
+        print(
+            f"[FleetOrchestrator] Reset all {len(self.controllers)} Spots to PATROL_PARK "
+            f"(Fog-of-War fleet map cleared: 0 discovered targets)."
+        )
 
     def gather_sensor_reports(self) -> None:
+        """
+        Strict Fog-of-War Sensor Fusion:
+          - `self.discovered_trash` starts EMPTY at t=0.
+          - Items ONLY appear on the fleet map when physically detected inside a
+            Spot robot's unobstructed 15m / +/-45 deg optical camera FOV.
+          - Stage 1 tags them `DETECTED_UNVERIFIED` with zero ground-truth class info.
+          - Stage 2 (`INSPECT_TRASH`) upgrades them to `VERIFIED` ONLY after PaliGemma runs.
+        """
         robots_map = {}
-        trash_map = {}
         active_assignments = {}
+
+        # Remove picked-up / binned / avoided items from active Fog-of-War map
+        stale_ids = [
+            tid for tid, info in self.discovered_trash.items()
+            if info["ref"]["state"] != "FREE" or not info["ref"]["is_collectible"]
+        ]
+        for tid in stale_ids:
+            self.discovered_trash.pop(tid, None)
 
         for ctrl in self.controllers:
             report = ctrl.collect_local_sensor_report()
@@ -283,24 +311,38 @@ class FleetOrchestrator:
             if report["target_item_id"] is not None:
                 active_assignments[report["target_item_id"]] = rid
 
+            # Ingest ONLY optical FOV camera detections from this robot
             for t_obs in report["detected_items"]:
-                trash_map[t_obs["id"]] = t_obs
+                tid = t_obs["id"]
+                if tid not in self.discovered_trash:
+                    self.total_discovered_count += 1
+                    t_obs["discovered_at_s"] = round(self.sim_time_s, 1)
+                    self.discovered_trash[tid] = t_obs
+                    print(
+                        f"[FOV DISCOVERY @ t={self.sim_time_s:.1f}s] {rid} spotted "
+                        f"unverified anomaly '{tid}' at ({t_obs['x']:.1f}, {t_obs['y']:.1f}) "
+                        f"in {t_obs['zone']} (dist={t_obs['dist_m']:.1f}m, status=DETECTED_UNVERIFIED)"
+                    )
+                else:
+                    # Keep existing pin; upgrade to VERIFIED if Stage 2 inspection finished
+                    existing = self.discovered_trash[tid]
+                    if t_obs["inspected_closeup"] and existing.get("status") != "VERIFIED":
+                        existing.update(t_obs)
 
-        # Ensure any remaining FREE collectible litter is visible to the global optimizer
-        for item in self.items:
-            if item["id"] not in trash_map and item["state"] == "FREE" and item["is_collectible"]:
-                trash_map[item["id"]] = {
-                    "id": item["id"],
-                    "x": item["x"],
-                    "y": item["y"],
-                    "variant": item["variant"],
-                    "sub_type": item["sub_type"],
-                    "state": item["state"],
-                    "is_collectible": item["is_collectible"],
-                    "inspected_closeup": item.get("inspected_closeup", False),
-                    "zone": get_park_zone(item["x"], item["y"]),
-                    "ref": item,
-                }
+        # Also sync Stage 2 verification on any already-discovered pin whose inspection just completed
+        for tid, info in self.discovered_trash.items():
+            ref = info["ref"]
+            if ref.get("inspected_closeup", False) and info.get("status") != "VERIFIED":
+                info["status"] = "VERIFIED"
+                info["inspected_closeup"] = True
+                info["x"] = float(ref["x"])
+                info["y"] = float(ref["y"])
+                info["category"] = ref.get("verified_category", "NON_RECYCLABLE")
+                info["variant"] = info["category"]
+                info["sub_type"] = ref.get("verified_sub_type", info["category"])
+                info["confidence"] = ref.get("verified_confidence")
+                info["bbox"] = ref.get("verified_bbox")
+                info["zone"] = get_park_zone(info["x"], info["y"])
 
         crowd_by_zone = self.pedestrians.get_zone_crowd_stats() if self.pedestrians is not None else {}
         zone_summary = {
@@ -312,7 +354,8 @@ class FleetOrchestrator:
             }
             for z in ZONE_NAMES
         }
-        for t_obs in trash_map.values():
+        # Only count DISCOVERED items on the fleet map (strict Fog-of-War!)
+        for t_obs in self.discovered_trash.values():
             z = t_obs["zone"]
             if z in zone_summary:
                 zone_summary[z]["trash_items"] += 1
@@ -323,12 +366,12 @@ class FleetOrchestrator:
             rz = r_info["zone"]
             if rz not in zone_summary:
                 continue
-            is_working = ctrl.task_state in ("APPROACH_TRASH", "VISION_CLASSIFY_CLOSEUP", "PICKUP_GRASP", "DELIVER_TO_BIN")
+            is_working = ctrl.task_state in ("APPROACH_TRASH", "INSPECT_TRASH", "PICKUP_GRASP", "DELIVER_TO_BIN")
             if is_working and (ctrl.struggle_events > 0 or (len(ctrl.backpack) >= 3 and zone_summary[rz]["trash_items"] >= STRUGGLE_ZONE_BACKLOG)):
                 zone_summary[rz]["struggling_robots"] += 1
 
         self.global_state["robots"] = robots_map
-        self.global_state["known_trash"] = trash_map
+        self.global_state["known_trash"] = dict(self.discovered_trash)
         self.global_state["active_assignments"] = active_assignments
         self.global_state["zones"] = zone_summary
         if self.pedestrians is not None:
@@ -434,7 +477,7 @@ class FleetOrchestrator:
         # Prefer pulling Spots that are actually resting / heading to cafe / patrolling
         resting_or_patrol = [
             c for c in backup_candidates
-            if c.task_state in ("RESTING_AT_CAFE", "RETURN_TO_CAFE", "PATROL_CHECK")
+            if c.task_state in ("RESTING_AT_CAFE", "RETURN_TO_CAFE", "PATROL_PARK")
         ]
 
         # 1. Check if any working robot is struggling or overwhelmed in its zone / neighborhood
@@ -443,7 +486,7 @@ class FleetOrchestrator:
         backlog_count: int = 0
 
         for ctrl in self.controllers:
-            if ctrl.task_state not in ("APPROACH_TRASH", "VISION_CLASSIFY_CLOSEUP", "PICKUP_GRASP", "DELIVER_TO_BIN"):
+            if ctrl.task_state not in ("APPROACH_TRASH", "INSPECT_TRASH", "PICKUP_GRASP", "DELIVER_TO_BIN"):
                 continue
             cz = get_park_zone(ctrl.pos_x, ctrl.pos_y)
             nearby_items = [
@@ -580,17 +623,19 @@ class FleetOrchestrator:
                 self.global_state["active_assignments"][target_ref["id"]] = robot.robot_id
                 dispatched_robots.add(robot.robot_id)
 
-            # Any remaining idle robot that didn't get an item (fewer items than idle robots):
-            # unload its backpack if carrying, otherwise go rest behind Humphry's Cafe!
+            # Any remaining idle robot with no discovered target: unload backpack if carrying,
+            # otherwise autonomously enter PATROL_PARK to sweep the park with its camera FOV!
             for robot in idle_robots:
                 if robot.robot_id not in dispatched_robots:
                     if not robot.trigger_delivery_if_carrying():
-                        robot.send_to_cafe_rest()
+                        if robot.task_state != "PATROL_PARK":
+                            robot.enter_patrol_park()
         else:
-            # No free litter left anywhere in the park -> unload backpacks, then rest behind Cafe!
+            # No discovered targets currently unassigned -> unload backpacks, else patrol park!
             for robot in idle_robots:
                 if not robot.trigger_delivery_if_carrying():
-                    robot.send_to_cafe_rest()
+                    if robot.task_state != "PATROL_PARK":
+                        robot.enter_patrol_park()
 
     def broadcast_telemetry_via_zmq(self) -> None:
         if self.zmq_pub_socket is None or zmq is None:
@@ -607,7 +652,7 @@ class FleetOrchestrator:
                 to_render.add(self._cam_rr_idx % n_ctrl)
                 self._cam_rr_idx = (self._cam_rr_idx + 1) % n_ctrl
             for idx, c in enumerate(self.controllers):
-                if c.task_state == "VISION_CLASSIFY_CLOSEUP" or c.robot_id not in self._live_cam_b64:
+                if c.task_state == "INSPECT_TRASH" or c.robot_id not in self._live_cam_b64:
                     to_render.add(idx)
             for idx in to_render:
                 rid_r = self.controllers[idx].robot_id
@@ -615,68 +660,159 @@ class FleetOrchestrator:
                 if b64 is not None:
                     self._live_cam_b64[rid_r] = b64
 
+        active_assign = self.global_state.get("active_assignments", {})
+
         for ctrl in self.controllers:
             rid = ctrl.robot_id
             assigned_target = None
+            vector_target = None
+
             if ctrl.target_item is not None:
+                is_ver = bool(ctrl.target_item.get("inspected_closeup", False))
+                disc_entry = self.discovered_trash.get(ctrl.target_item["id"])
+                tx = float(disc_entry["x"]) if disc_entry is not None else float(ctrl.target_item["x"])
+                ty = float(disc_entry["y"]) if disc_entry is not None else float(ctrl.target_item["y"])
+                t_variant = (
+                    ctrl.target_item.get("verified_category", "VERIFIED")
+                    if is_ver
+                    else "UNVERIFIED"
+                )
+                t_sub = (
+                    ctrl.target_item.get("verified_sub_type", t_variant)
+                    if is_ver
+                    else "Unverified Anomaly (Stage 1)"
+                )
                 assigned_target = {
                     "id": ctrl.target_item["id"],
-                    "sub_type": ctrl.target_item["sub_type"],
-                    "variant": ctrl.target_item["variant"],
-                    "x": round(ctrl.target_item["x"], 2),
-                    "y": round(ctrl.target_item["y"], 2),
-                    "zone": get_park_zone(ctrl.target_item["x"], ctrl.target_item["y"]),
+                    "sub_type": t_sub,
+                    "variant": t_variant,
+                    "verified": is_ver,
+                    "x": round(tx, 2),
+                    "y": round(ty, 2),
+                    "zone": get_park_zone(tx, ty),
                 }
-            elif ctrl.backpack or ctrl._dropping_item is not None:
+                vector_target = {
+                    "x": round(tx, 2),
+                    "y": round(ty, 2),
+                    "kind": "TRASH_VERIFIED" if is_ver else "TRASH_UNVERIFIED",
+                    "label": ctrl.target_item["id"],
+                }
+            elif ctrl.task_state in ("DELIVER_TO_BIN", "DROP_IN_BIN") or ctrl.backpack or ctrl._dropping_item is not None:
                 assigned_target = {
                     "id": ctrl.target_bin["code"],
                     "sub_type": f"Backpack [{len(ctrl.backpack)}/{BACKPACK_CAPACITY}] -> {ctrl.target_bin['code']}",
                     "variant": ctrl.target_bin["category"],
+                    "verified": True,
                     "x": round(ctrl.target_bin["x"], 2),
                     "y": round(ctrl.target_bin["y"], 2),
                     "zone": get_park_zone(ctrl.target_bin["x"], ctrl.target_bin["y"]),
                 }
+                vector_target = {
+                    "x": round(ctrl.target_bin["x"], 2),
+                    "y": round(ctrl.target_bin["y"], 2),
+                    "kind": "BIN",
+                    "label": ctrl.target_bin["code"],
+                }
+            elif ctrl.task_state == "PATROL_PARK" and ctrl.patrol_goal is not None:
+                vector_target = {
+                    "x": round(ctrl.patrol_goal[0], 2),
+                    "y": round(ctrl.patrol_goal[1], 2),
+                    "kind": "PATROL",
+                    "label": "PATROL_WP",
+                }
+            elif ctrl.task_state == "RETURN_TO_CAFE":
+                rx, ry, _ = ctrl.cafe_rest_slot
+                vector_target = {
+                    "x": round(rx, 2),
+                    "y": round(ry, 2),
+                    "kind": "CAFE_REST",
+                    "label": "CAFE_BAY",
+                }
 
             robots_payload[rid] = {
                 "robot_id": rid,
+                "color": ctrl.color_hex,
                 "position": [round(ctrl.pos_x, 2), round(ctrl.pos_y, 2)],
                 "z": round(ctrl.pos_z, 2),
                 "yaw_deg": round(math.degrees(ctrl.yaw_rad), 1),
+                "fov_range_m": ctrl.fov_range_m,
+                "fov_half_deg": ctrl.fov_half_angle_deg,
                 "zone": get_park_zone(ctrl.pos_x, ctrl.pos_y),
                 "task_state": ctrl.task_state,
                 "backpack_count": len(ctrl.backpack),
                 "backpack_capacity": BACKPACK_CAPACITY,
                 "backpack_categories": [it["category"] for it in ctrl.backpack],
                 "assigned_target": assigned_target,
+                "vector_target": vector_target,
                 "total_deposited": ctrl.total_deposited_in_bin,
+                "is_backup_responder": ctrl.is_backup_responder,
             }
 
             live_b64 = self._live_cam_b64.get(rid)
             if ctrl.latest_vision_feed is not None:
                 feed_copy = dict(ctrl.latest_vision_feed)
-                feed_copy["active_closeup"] = (ctrl.task_state == "VISION_CLASSIFY_CLOSEUP")
-                if live_b64 is not None:
+                is_inspecting_now = (ctrl.task_state == "INSPECT_TRASH")
+                feed_copy["active_closeup"] = is_inspecting_now
+                # During live INSPECT_TRASH keep the 224x224 ground crop visible; otherwise stream live nose POV
+                if not is_inspecting_now and live_b64 is not None:
                     feed_copy["image_b64"] = live_b64
                     feed_copy["live_pov"] = True
+                else:
+                    feed_copy["live_pov"] = False
                 vision_feeds_payload[rid] = feed_copy
             elif live_b64 is not None:
                 vision_feeds_payload[rid] = {
                     "robot_id": rid,
                     "active_closeup": False,
                     "live_pov": True,
+                    "inspected": False,
+                    "status": "PATROL_SCAN",
                     "detected_category": None,
                     "confidence": None,
+                    "bbox": None,
                     "should_pick_up": None,
                     "sub_type": None,
                     "image_b64": live_b64,
                 }
 
-        remaining_free = sum(1 for i in self.items if i["is_collectible"] and i["state"] == "FREE")
-        active_total_litter = sum(1 for i in self.items if i["state"] != "POOL_HIDDEN")
+        # STRICT FOG-OF-WAR: Only broadcast targets actually discovered by robot camera FOVs!
+        discovered_targets_payload = []
+        unverified_cnt = 0
+        verified_cnt = 0
+        for tid, info in self.discovered_trash.items():
+            st = info.get("status", "DETECTED_UNVERIFIED")
+            if st == "VERIFIED":
+                verified_cnt += 1
+            else:
+                unverified_cnt += 1
+            discovered_targets_payload.append({
+                "id": tid,
+                "x": round(float(info["x"]), 2),
+                "y": round(float(info["y"]), 2),
+                "status": st,
+                "category": info.get("category", "UNVERIFIED"),
+                "sub_type": info.get("sub_type", "Unverified Anomaly"),
+                "confidence": info.get("confidence"),
+                "zone": info.get("zone", "ZONE_CENTER"),
+                "discovered_by": info.get("discovered_by"),
+                "assigned_to": active_assign.get(tid),
+            })
+
         total_binned = sum(b["collected"] for b in self.bins)
         resting_count = sum(
             1 for c in self.controllers if c.task_state in ("RESTING_AT_CAFE", "RETURN_TO_CAFE")
         )
+        patrol_count = sum(1 for c in self.controllers if c.task_state == "PATROL_PARK")
+
+        # Optional live visitor markers for minimap context
+        ped_points = []
+        if self.pedestrians is not None:
+            for ag in self.pedestrians.agents:
+                ped_points.append({
+                    "x": round(ag.x, 1),
+                    "y": round(ag.y, 1),
+                    "type": ag.spec.group_type,
+                })
 
         payload = {
             "sim_time_s": round(self.sim_time_s, 2),
@@ -684,6 +820,8 @@ class FleetOrchestrator:
             "num_robots": len(self.controllers),
             "backpack_capacity": BACKPACK_CAPACITY,
             "robots": robots_payload,
+            "discovered_targets": discovered_targets_payload,
+            "pedestrian_points": ped_points,
             "vision_feeds": vision_feeds_payload,
             "pedestrians": self.global_state.get("pedestrians", {}),
             "backup_alert": self.latest_backup_alert,
@@ -694,11 +832,15 @@ class FleetOrchestrator:
                 "zone_stats": self.global_state["zones"],
             },
             "fleet_totals": {
-                "remaining_free_trash": remaining_free,
+                "remaining_free_trash": len(discovered_targets_payload),
+                "discovered_active": len(discovered_targets_payload),
+                "discovered_unverified": unverified_cnt,
+                "discovered_verified": verified_cnt,
+                "total_discovered": self.total_discovered_count,
                 "total_carried": sum(len(c.backpack) for c in self.controllers),
                 "total_binned": total_binned,
-                "total_litter": active_total_litter,
                 "resting_at_cafe": resting_count,
+                "patrolling": patrol_count,
                 "backup_calls": self.total_backup_calls,
             },
         }

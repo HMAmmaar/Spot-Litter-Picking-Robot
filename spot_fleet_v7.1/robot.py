@@ -41,9 +41,14 @@ from spot_config import (
     CAFE_REST_FACING_YAW_DEG,
     CAFE_REST_MAX_S,
     CAFE_REST_MIN_S,
+    CAMERA_FOV_HALF_ANGLE_DEG,
+    CAMERA_FOV_RANGE_M,
+    INSPECT_TRIGGER_DIST_M,
     PATROL_SWEEP_TIMEOUT_S,
+    PATROL_WAYPOINTS_BEFORE_REST,
     WORKSPACE_ROOT,
     get_park_zone,
+    get_robot_color,
 )
 
 Point2D = Tuple[float, float]
@@ -87,6 +92,35 @@ def _smoothstep(t: float) -> float:
 def _lerp_pose(a: np.ndarray, b: np.ndarray, alpha: float) -> np.ndarray:
     s = _smoothstep(alpha)
     return a + (b - a) * s
+
+
+def _estimate_crop_bbox(rgb: np.ndarray) -> List[float]:
+    """
+    Computes a real pixel-derived normalized [x1, y1, x2, y2] bounding box (0..1)
+    around the central non-grass foreground object inside the 224x224 MuJoCo crop.
+    """
+    try:
+        h, w = rgb.shape[:2]
+        # Focus on lower-center ROI where the ground item sits (ignore sky/trees at top)
+        y0, y1 = int(h * 0.18), int(h * 0.94)
+        x0, x1 = int(w * 0.10), int(w * 0.90)
+        roi = rgb[y0:y1, x0:x1].astype(np.float32)
+        # Estimate background grass median color from the ROI border pixels
+        border = np.concatenate([roi[0, :], roi[-1, :], roi[:, 0], roi[:, -1]], axis=0)
+        bg_med = np.median(border, axis=0)
+        diff = np.linalg.norm(roi - bg_med, axis=-1)
+        mask = diff > 28.0
+        ys, xs = np.where(mask)
+        if len(xs) >= 30:
+            bx1 = max(0.05, (x0 + float(xs.min())) / w - 0.03)
+            by1 = max(0.05, (y0 + float(ys.min())) / h - 0.03)
+            bx2 = min(0.95, (x0 + float(xs.max())) / w + 0.03)
+            by2 = min(0.95, (y0 + float(ys.max())) / h + 0.03)
+            if (bx2 - bx1) >= 0.08 and (by2 - by1) >= 0.08:
+                return [round(bx1, 3), round(by1, 3), round(bx2, 3), round(by2, 3)]
+    except Exception:
+        pass
+    return [0.28, 0.24, 0.72, 0.78]
 
 
 def _build_terrain_frame(
@@ -301,6 +335,8 @@ class SpotAutonomousLitterController:
         edge_ai_bridge: EdgeAI_RoboticsBridge,
         fleet_controllers: Optional[List["SpotAutonomousLitterController"]] = None,
         cafe_rest_slot: Optional[Tuple[float, float, float]] = None,
+        patrol_route: Optional[Sequence[Point2D]] = None,
+        color_hex: Optional[str] = None,
     ) -> None:
         self.model = model
         self.data = data
@@ -319,6 +355,10 @@ class SpotAutonomousLitterController:
             if cafe_rest_slot is not None
             else (CAFE_REST_CENTER_XY[0], CAFE_REST_CENTER_XY[1], CAFE_REST_FACING_YAW_DEG)
         )
+        self.patrol_route: List[Point2D] = list(patrol_route) if patrol_route else [
+            (25.0, -320.0), (-42.0, -285.0), (55.0, -215.0),
+            (135.0, -135.0), (195.0, -105.0), (88.0, 28.0),
+        ]
 
         # Resolve MuJoCo IDs once at init for O(1) per-frame updates
         fj_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"{self.prefix}freejoint")
@@ -348,11 +388,11 @@ class SpotAutonomousLitterController:
             obstacle_map.get_terrain_normal(self.pos_x, self.pos_y), dtype=np.float64
         )
         self.gait_phase: float = 0.0
-        park_diag = math.hypot(
-            obstacle_map.xmax - obstacle_map.xmin,
-            obstacle_map.ymax - obstacle_map.ymin,
-        )
-        self.sensor_range_m: float = max(95.0, park_diag)
+        # Physical forward camera optical FOV frustum (strict Fog-of-War discovery!)
+        self.fov_range_m: float = CAMERA_FOV_RANGE_M
+        self.fov_half_angle_deg: float = CAMERA_FOV_HALF_ANGLE_DEG
+        self.fov_half_angle_rad: float = math.radians(CAMERA_FOV_HALF_ANGLE_DEG)
+        self.sensor_range_m: float = CAMERA_FOV_RANGE_M
 
         # Locomotion tuning (brisk, natural Spot trot across 90m park)
         self.max_vx: float = 2.95
@@ -368,9 +408,9 @@ class SpotAutonomousLitterController:
         self._escape_timer: float = 0.0
         self._escape_turn_dir: float = 1.0
 
-        # Task & 5-Item Backpack State Machine
+        # Task & 5-Item Backpack State Machine (starts in PATROL_PARK under strict Fog-of-War)
         self.auto_cleanup: bool = True
-        self.task_state: str = "IDLE_AWAITING_DISPATCH"
+        self.task_state: str = "PATROL_PARK"
         self.target_item: Optional[dict] = None
         self.target_bin: dict = self.bins[0]
         self.backpack: List[dict] = []
@@ -379,18 +419,23 @@ class SpotAutonomousLitterController:
         self.state_timer: float = 0.0
         self.total_deposited_in_bin: int = 0
 
-        # Cafe Rest Bay, Periodic Patrol Check, Backup & Struggle State
+        # Cafe Rest Bay, Autonomous Patrol (`PATROL_PARK`), Backup & Struggle State
         try:
             _idx_num = int(robot_id.split("_")[-1])
         except Exception:
             _idx_num = 0
         self._robot_index: int = _idx_num
+        self.color_hex: str = color_hex if color_hex else get_robot_color(_idx_num)
         span_rest = max(1.0, CAFE_REST_MAX_S - CAFE_REST_MIN_S)
         self.rest_duration_s: float = CAFE_REST_MIN_S + ((_idx_num * 3.5) % span_rest)
         self.rest_timer: float = 0.0
         self.rest_crouch_blend: float = 0.0  # 0.0 = standing, 1.0 = crouched resting at cafe
-        self.patrol_goal: Optional[Point2D] = None
+        self.patrol_idx: int = 0
+        self.patrol_goal: Optional[Point2D] = self.patrol_route[0] if self.patrol_route else None
         self.patrol_timer: float = 0.0
+        self.patrol_waypoints_visited: int = 0
+        self._patrol_scan_timer: float = 0.0
+        self._patrol_sweep_phase: float = _idx_num * 1.1
         self.needs_patrol_goal: bool = False
         self.is_backup_responder: bool = False
         self.backup_zone: Optional[str] = None
@@ -401,11 +446,12 @@ class SpotAutonomousLitterController:
         # Smoothly tracked arm joint vector
         self.current_arm_q: np.ndarray = ARM_POSE_CRUISE.copy()
 
-        # Latest close-range vision feed payload & async Modal future
+        # Latest close-range vision feed payload & async Modal future (ONLY populated after INSPECT_TRASH)
         self.latest_vision_feed: Optional[Dict[str, object]] = None
         self._vision_future: Optional[concurrent.futures.Future] = None
         self._vision_submitted: bool = False
         self._vision_wait_s: float = 0.0
+        self._last_crop_bbox: Optional[List[float]] = None
 
         self._write_pose_to_mujoco(0.0)
 
@@ -444,13 +490,18 @@ class SpotAutonomousLitterController:
             self._vision_future = None
         self._vision_submitted = False
         self._vision_wait_s = 0.0
-        self.task_state = "IDLE_AWAITING_DISPATCH"
+        self._last_crop_bbox = None
+        self.latest_vision_feed = None
+        self.task_state = "PATROL_PARK"
         self.state_timer = 0.0
         self.total_deposited_in_bin = 0
         self.rest_timer = 0.0
         self.rest_crouch_blend = 0.0
-        self.patrol_goal = None
+        self.patrol_idx = 0
+        self.patrol_goal = self.patrol_route[0] if self.patrol_route else None
         self.patrol_timer = 0.0
+        self.patrol_waypoints_visited = 0
+        self._patrol_scan_timer = 0.0
         self.needs_patrol_goal = False
         self.is_backup_responder = False
         self.backup_zone = None
@@ -464,7 +515,7 @@ class SpotAutonomousLitterController:
             self.auto_cleanup
             and len(self.backpack) < BACKPACK_CAPACITY
             and self.target_item is None
-            and self.task_state in ("IDLE_AWAITING_DISPATCH", "PATROL_CHECK")
+            and self.task_state in ("IDLE_AWAITING_DISPATCH", "PATROL_PARK")
         )
 
     def is_available_for_backup(self) -> bool:
@@ -476,7 +527,7 @@ class SpotAutonomousLitterController:
             and self.task_state in (
                 "RESTING_AT_CAFE",
                 "RETURN_TO_CAFE",
-                "PATROL_CHECK",
+                "PATROL_PARK",
                 "IDLE_AWAITING_DISPATCH",
             )
         )
@@ -484,7 +535,6 @@ class SpotAutonomousLitterController:
     def assign_target(self, item: dict) -> None:
         self.target_item = item
         self.task_state = "APPROACH_TRASH"
-        self.patrol_goal = None
         self.needs_patrol_goal = False
         self.is_backup_responder = False
         self.backup_zone = None
@@ -495,7 +545,6 @@ class SpotAutonomousLitterController:
         """Wakes Spot from cafe rest/patrol and dispatches it urgently as Gemma-2 backup."""
         self.target_item = item
         self.task_state = "APPROACH_TRASH"
-        self.patrol_goal = None
         self.needs_patrol_goal = False
         self.rest_timer = 0.0
         self.is_backup_responder = True
@@ -503,18 +552,34 @@ class SpotAutonomousLitterController:
         self._astar_goal = None
         self._astar_replan_timer = ASTAR_REPLAN_INTERVAL_S
 
+    def enter_patrol_park(self, override_goal: Optional[Point2D] = None) -> None:
+        """Enters `PATROL_PARK`, sweeping this robot's distributed park sector."""
+        if override_goal is not None:
+            self.patrol_goal = override_goal
+        elif self.patrol_route:
+            self.patrol_goal = self.patrol_route[self.patrol_idx % len(self.patrol_route)]
+        self.patrol_timer = 0.0
+        self._patrol_scan_timer = 0.0
+        self.rest_timer = 0.0
+        self.needs_patrol_goal = False
+        self.is_backup_responder = False
+        self.backup_zone = None
+        self.task_state = "PATROL_PARK"
+        self._astar_goal = None
+        self._astar_replan_timer = ASTAR_REPLAN_INTERVAL_S
+
     def send_to_cafe_rest(self) -> bool:
         """Routes an idle, empty-backpack Spot to rest & recharge behind Humphry's Cafe."""
         if (
             self.auto_cleanup
-            and self.task_state == "IDLE_AWAITING_DISPATCH"
+            and self.task_state in ("IDLE_AWAITING_DISPATCH", "PATROL_PARK")
             and len(self.backpack) == 0
             and self.target_item is None
         ):
             self.task_state = "RETURN_TO_CAFE"
             self.is_backup_responder = False
             self.backup_zone = None
-            self.patrol_goal = None
+            self.patrol_waypoints_visited = 0
             self.needs_patrol_goal = False
             self._astar_goal = None
             self._astar_replan_timer = ASTAR_REPLAN_INTERVAL_S
@@ -522,28 +587,20 @@ class SpotAutonomousLitterController:
         return False
 
     def start_patrol_check(self, goal_xy: Point2D) -> None:
-        """Sends a rested Spot out from the cafe to sweep Highams Park for new litter."""
-        self.patrol_goal = goal_xy
-        self.patrol_timer = 0.0
-        self.rest_timer = 0.0
-        self.needs_patrol_goal = False
-        self.is_backup_responder = False
-        self.backup_zone = None
-        self.task_state = "PATROL_CHECK"
-        self._astar_goal = None
-        self._astar_replan_timer = ASTAR_REPLAN_INTERVAL_S
+        """Sends a rested Spot out from the cafe back into `PATROL_PARK`."""
+        self.patrol_waypoints_visited = 0
+        self.enter_patrol_park(override_goal=goal_xy)
 
     def trigger_delivery_if_carrying(self) -> bool:
         """If carrying >=1 item and no free litter remains, route to unload the backpack."""
         if (
             self.auto_cleanup
-            and self.task_state in ("IDLE_AWAITING_DISPATCH", "PATROL_CHECK", "RETURN_TO_CAFE")
+            and self.task_state in ("IDLE_AWAITING_DISPATCH", "PATROL_PARK", "RETURN_TO_CAFE")
             and len(self.backpack) > 0
             and self.target_item is None
         ):
             self.target_bin = self._select_best_bin_for_backpack()
             self.task_state = "DELIVER_TO_BIN"
-            self.patrol_goal = None
             self._astar_goal = None
             self._astar_replan_timer = ASTAR_REPLAN_INTERVAL_S
             return True
@@ -567,25 +624,94 @@ class SpotAutonomousLitterController:
             key=lambda b: math.hypot(b["approach_x"] - self.pos_x, b["approach_y"] - self.pos_y),
         )
 
-    def collect_local_sensor_report(self) -> dict:
-        detected_items = []
+    def scan_camera_fov(self) -> List[dict]:
+        """
+        Strict Stage-1 Optical Discovery (Fog-of-War):
+        Only detects ground-truth MuJoCo items that satisfy ALL three physical camera checks:
+          1. Distance: 0.25m <= dist <= fov_range_m (15m)
+          2. Horizontal Angle: |bearing - yaw| <= fov_half_angle_rad (+/-45 deg cone)
+          3. Line-of-Sight Occlusion: no building, tree trunk, fence, or bin hub blocking
+        NEVER leaks ground-truth `category` or `sub_type` before Stage 2 (`INSPECT_TRASH`)!
+        """
+        # Resting robots behind the cafe have cameras parked/sleeping
+        if self.task_state == "RESTING_AT_CAFE":
+            return []
+
+        detected: List[dict] = []
+        cam_xy = (self.pos_x, self.pos_y)
+        max_r = self.fov_range_m
+        half_fov = self.fov_half_angle_rad
+
         for item in self.items:
             if item["state"] != "FREE" or not item["is_collectible"]:
                 continue
-            dist = math.hypot(item["x"] - self.pos_x, item["y"] - self.pos_y)
-            if dist <= self.sensor_range_m:
-                detected_items.append({
-                    "id": item["id"],
-                    "x": item["x"],
-                    "y": item["y"],
-                    "variant": item["variant"],
-                    "sub_type": item["sub_type"],
-                    "state": item["state"],
-                    "is_collectible": item["is_collectible"],
-                    "inspected_closeup": item.get("inspected_closeup", False),
-                    "zone": get_park_zone(item["x"], item["y"]),
-                    "ref": item,
-                })
+            ix, iy = float(item["x"]), float(item["y"])
+            dx = ix - self.pos_x
+            dy = iy - self.pos_y
+            dist = math.hypot(dx, dy)
+            if dist > max_r:
+                continue
+
+            # Forward camera cone check (+/- 45 degrees)
+            bearing = math.atan2(dy, dx)
+            ang_err = abs((bearing - self.yaw_rad + math.pi) % (2.0 * math.pi) - math.pi)
+            if dist > 1.2 and ang_err > half_fov:
+                continue
+
+            # Physical obstacle occlusion check (buildings, fences, bin hubs, trees)
+            if not self.obstacle_map.has_optical_line_of_sight(cam_xy, (ix, iy)):
+                continue
+
+            is_verified = bool(item.get("inspected_closeup", False))
+            if is_verified:
+                est_x, est_y = ix, iy
+                det_status = "VERIFIED"
+                det_cat = item.get("verified_category", "NON_RECYCLABLE")
+                det_sub = item.get("verified_sub_type", "Verified Litter")
+                det_conf = item.get("verified_confidence")
+                det_bbox = item.get("verified_bbox")
+            else:
+                # Stage 1 rough estimate (deterministic tiny range jitter, zero ground-truth class!)
+                h = hash(item["id"])
+                jitter = min(0.22, dist * 0.015)
+                est_x = ix + (((h & 0xFF) / 127.5) - 1.0) * jitter
+                est_y = iy + ((((h >> 8) & 0xFF) / 127.5) - 1.0) * jitter
+                det_status = "DETECTED_UNVERIFIED"
+                det_cat = "UNVERIFIED"
+                det_sub = "Unverified Anomaly"
+                det_conf = None
+                det_bbox = None
+
+            detected.append({
+                "id": item["id"],
+                "x": est_x,
+                "y": est_y,
+                "dist_m": round(dist, 2),
+                "status": det_status,
+                "variant": det_cat,
+                "category": det_cat,
+                "sub_type": det_sub,
+                "confidence": det_conf,
+                "bbox": det_bbox,
+                "state": item["state"],
+                "is_collectible": item["is_collectible"],
+                "inspected_closeup": is_verified,
+                "zone": get_park_zone(est_x, est_y),
+                "discovered_by": self.robot_id,
+                "ref": item,
+            })
+
+        return detected
+
+    def collect_local_sensor_report(self) -> dict:
+        detected_items = self.scan_camera_fov()
+
+        target_sub = None
+        if self.target_item is not None:
+            if self.target_item.get("inspected_closeup", False):
+                target_sub = self.target_item.get("verified_sub_type", "Verified Litter")
+            else:
+                target_sub = "Unverified Anomaly (Stage 1)"
 
         return {
             "robot_id": self.robot_id,
@@ -598,14 +724,18 @@ class SpotAutonomousLitterController:
             "backpack_capacity": BACKPACK_CAPACITY,
             "backpack_categories": [it["category"] for it in self.backpack],
             "target_item_id": self.target_item["id"] if self.target_item is not None else None,
-            "target_sub_type": self.target_item["sub_type"] if self.target_item is not None else None,
+            "target_sub_type": target_sub,
             "target_coords": (
                 [round(self.target_item["x"], 2), round(self.target_item["y"], 2)]
                 if self.target_item is not None
                 else None
             ),
             "carried_item_id": self.backpack[0]["id"] if self.backpack else None,
-            "carried_sub_type": self.backpack[0]["sub_type"] if self.backpack else None,
+            "carried_sub_type": (
+                self.backpack[0].get("verified_sub_type", self.backpack[0]["category"])
+                if self.backpack
+                else None
+            ),
             "target_bin_code": self.target_bin["code"] if self.target_bin is not None else None,
             "total_deposited": self.total_deposited_in_bin,
             "is_backup_responder": self.is_backup_responder,
@@ -613,7 +743,7 @@ class SpotAutonomousLitterController:
             "detected_pedestrians": [
                 (round(px, 1), round(py, 1))
                 for px, py in self.pedestrian_positions
-                if math.hypot(px - self.pos_x, py - self.pos_y) <= 28.0
+                if math.hypot(px - self.pos_x, py - self.pos_y) <= 22.0
             ],
             "detected_items": detected_items,
         }
@@ -677,12 +807,12 @@ class SpotAutonomousLitterController:
         wz = max(-self.max_wz * 0.85, min(self.max_wz * 0.85, yaw_err * 3.2))
         return wz, abs(yaw_err)
 
-    def _capture_closeup_png_bytes(self, item: dict) -> Tuple[bytes, Optional[str]]:
+    def _capture_closeup_png_bytes(self, item: dict) -> Tuple[bytes, Optional[str], List[float]]:
         """
         Renders a real 224x224 RGB frame from Spot's front camera aimed directly at
-        the litter item using `mujoco.Renderer`, encodes it to PNG bytes for Modal
-        PaliGemma, and saves the first 10 captured crops into `debug_crops/`.
-        Returns `(png_bytes, base64_jpeg_for_dashboard)`.
+        the litter item using `mujoco.Renderer`, computes a pixel-derived bounding box,
+        encodes to PNG bytes for Modal PaliGemma, and saves the first 10 crops into `debug_crops/`.
+        Returns `(png_bytes, base64_jpeg_for_dashboard, normalized_bbox)`.
         """
         renderer = self._get_vision_renderer(self.model)
         if renderer is not None and _HAS_PIL and Image is not None:
@@ -714,6 +844,7 @@ class SpotAutonomousLitterController:
 
                 renderer.update_scene(self.data, camera=cam)
                 rgb = renderer.render()
+                bbox = _estimate_crop_bbox(rgb)
 
                 img = Image.fromarray(rgb)
                 png_buf = io.BytesIO()
@@ -731,7 +862,7 @@ class SpotAutonomousLitterController:
                     cls._DEBUG_CROPS_SAVED += 1
 
                 b64_jpg = self.edge_ai_bridge.encode_image_to_base64_jpeg(img)
-                return png_bytes, b64_jpg
+                return png_bytes, b64_jpg, bbox
             except Exception as exc:
                 print(f"[{self.robot_id}] MuJoCo 224x224 render failed ({exc}); using synthetic frame.")
 
@@ -745,7 +876,7 @@ class SpotAutonomousLitterController:
             buf = io.BytesIO()
             synth_img.save(buf, format="PNG")
             png_bytes = buf.getvalue()
-        return png_bytes, self.edge_ai_bridge.encode_image_to_base64_jpeg(synth_img)
+        return png_bytes, self.edge_ai_bridge.encode_image_to_base64_jpeg(synth_img), [0.28, 0.24, 0.72, 0.78]
 
     def step_robot_actuators(self, dt: float) -> None:
         if self._is_shutdown:
@@ -790,25 +921,52 @@ class SpotAutonomousLitterController:
                     self.needs_patrol_goal = True
                     self.rest_timer = 0.0
 
-            elif self.task_state == "PATROL_CHECK":
+            elif self.task_state == "PATROL_PARK":
                 self.patrol_timer += dt
+                self._patrol_sweep_phase += dt * 1.15
                 if self.patrol_goal is None:
-                    self.task_state = "RETURN_TO_CAFE"
-                else:
-                    px, py = self.patrol_goal
-                    vx, wz, dist = self._steer_along_cached_astar(px, py, 2.2, dt)
-                    # Gentle patrol pace while scanning the park
-                    vx *= 0.85
-                    if dist <= 2.2 or self.patrol_timer >= PATROL_SWEEP_TIMEOUT_S:
-                        # Patrol sweep clear -> head back behind Humphry's Cafe to rest
-                        self.patrol_goal = None
-                        self.patrol_timer = 0.0
+                    if self.patrol_route:
+                        self.patrol_goal = self.patrol_route[self.patrol_idx % len(self.patrol_route)]
+                    else:
                         self.task_state = "RETURN_TO_CAFE"
-                        self._astar_goal = None
-                        self._astar_replan_timer = ASTAR_REPLAN_INTERVAL_S
-                        print(
-                            f"[{self.robot_id}] Patrol check clear -> returning behind Humphry's Cafe to rest"
-                        )
+                else:
+                    if self._patrol_scan_timer > 0.0:
+                        # Brief checkpoint sweep: rotate gently left/right to scan +/-45 deg FOV
+                        self._patrol_scan_timer -= dt
+                        vx = 0.0
+                        wz = 1.45 * math.sin(self._patrol_scan_timer * 3.8)
+                        if self._patrol_scan_timer <= 0.0:
+                            self.patrol_waypoints_visited += 1
+                            self.patrol_idx = (self.patrol_idx + 1) % max(1, len(self.patrol_route))
+                            self.patrol_timer = 0.0
+                            if (
+                                self.patrol_waypoints_visited >= PATROL_WAYPOINTS_BEFORE_REST
+                                and len(self.backpack) == 0
+                            ):
+                                self.patrol_waypoints_visited = 0
+                                self.patrol_goal = None
+                                self.task_state = "RETURN_TO_CAFE"
+                                self._astar_goal = None
+                                self._astar_replan_timer = ASTAR_REPLAN_INTERVAL_S
+                                print(
+                                    f"[{self.robot_id}] Patrol sweep clear -> returning behind Humphry's Cafe to rest"
+                                )
+                            else:
+                                self.patrol_goal = (
+                                    self.patrol_route[self.patrol_idx % len(self.patrol_route)]
+                                    if self.patrol_route
+                                    else None
+                                )
+                                self._astar_goal = None
+                    else:
+                        px, py = self.patrol_goal
+                        vx, wz, dist = self._steer_along_cached_astar(px, py, 2.2, dt)
+                        # Gentle patrol pace + subtle camera FOV weave to sweep grass & trails
+                        vx *= 0.90
+                        wz += 0.28 * math.sin(self._patrol_sweep_phase)
+                        if dist <= 2.2 or self.patrol_timer >= PATROL_SWEEP_TIMEOUT_S:
+                            self._patrol_scan_timer = 1.15
+                            self.patrol_timer = 0.0
 
             elif self.task_state == "APPROACH_TRASH":
                 if self.target_item is None or self.target_item["state"] != "FREE":
@@ -818,14 +976,14 @@ class SpotAutonomousLitterController:
                     tx, ty = self.target_item["x"], self.target_item["y"]
                     dist = math.hypot(tx - self.pos_x, ty - self.pos_y)
 
-                    if not self.target_item.get("inspected_closeup", False) and dist <= 1.75:
-                        self.task_state = "VISION_CLASSIFY_CLOSEUP"
+                    if not self.target_item.get("inspected_closeup", False) and dist <= INSPECT_TRIGGER_DIST_M:
+                        self.task_state = "INSPECT_TRASH"
                         self.state_timer = 0.0
                         self._vision_future = None
                         self._vision_submitted = False
                         self._vision_wait_s = 0.0
                     elif self.target_item.get("inspected_closeup", False) and dist <= 1.05:
-                        # Stand cleanly at arm reach (~0.90m) and face the litter item
+                        # Stand cleanly at arm reach (~0.90m) and face the verified litter item
                         wz, yaw_err_abs = self._turn_toward(tx, ty)
                         if yaw_err_abs < 0.25:
                             self.task_state = "PICKUP_GRASP"
@@ -834,7 +992,7 @@ class SpotAutonomousLitterController:
                     else:
                         vx, wz, _ = self._steer_along_cached_astar(tx, ty, 0.90, dt)
 
-            elif self.task_state == "VISION_CLASSIFY_CLOSEUP":
+            elif self.task_state == "INSPECT_TRASH":
                 self.state_timer += dt
                 target_arm_q = ARM_POSE_INSPECT
                 if self.target_item is None or self.target_item["state"] != "FREE":
@@ -843,7 +1001,7 @@ class SpotAutonomousLitterController:
                     self._vision_submitted = False
                     self.task_state = "IDLE_AWAITING_DISPATCH"
                 else:
-                    # Step 1: Turn cleanly to face the litter item before snapping the camera crop
+                    # Step 1: Turn cleanly to face the unverified anomaly & tilt arm down to capture crop
                     if not self._vision_submitted:
                         wz, yaw_err_abs = self._turn_toward(self.target_item["x"], self.target_item["y"])
                         if yaw_err_abs < 0.22 or self.state_timer >= 0.30:
@@ -852,7 +1010,8 @@ class SpotAutonomousLitterController:
                                 self.target_item["x"] - self.pos_x,
                                 self.target_item["y"] - self.pos_y,
                             )
-                            png_bytes, crop_b64 = self._capture_closeup_png_bytes(self.target_item)
+                            png_bytes, crop_b64, crop_bbox = self._capture_closeup_png_bytes(self.target_item)
+                            self._last_crop_bbox = crop_bbox
                             self._vision_future = self.edge_ai_bridge.submit_classify_image(
                                 image_bytes=png_bytes,
                                 candidate=self.target_item,
@@ -861,14 +1020,17 @@ class SpotAutonomousLitterController:
                             )
                             self._vision_submitted = True
                             self._vision_wait_s = 0.0
+                            # STRICT FOG-OF-WAR: Never display ground-truth label/category before PaliGemma finishes!
                             self.latest_vision_feed = {
                                 "robot_id": self.robot_id,
                                 "item_id": self.target_item["id"],
-                                "sub_type": self.target_item["sub_type"],
+                                "sub_type": "Unverified Park Anomaly",
                                 "distance_m": round(dist_now, 2),
-                                "status": "INSPECTING_WITH_PALIGEMMA",
-                                "detected_category": "PENDING...",
-                                "confidence": 0.0,
+                                "status": "INSPECTING",
+                                "inspected": False,
+                                "detected_category": None,
+                                "confidence": None,
+                                "bbox": None,
                                 "should_pick_up": None,
                                 "source": f"modal:{self.edge_ai_bridge.vision_model_id}",
                                 "image_b64": crop_b64,
@@ -879,7 +1041,7 @@ class SpotAutonomousLitterController:
                         prev_wait = self._vision_wait_s
                         self._vision_wait_s += dt
                         if prev_wait < 4.0 <= self._vision_wait_s:
-                            print(f"[{self.robot_id}] Waiting for Modal L4 GPU cold start (non-blocking)...")
+                            print(f"[{self.robot_id}] Waiting for Modal GPU cold start (non-blocking)...")
                         done = self._vision_future is not None and self._vision_future.done()
                         timed_out = self._vision_wait_s >= 120.0
 
@@ -912,15 +1074,28 @@ class SpotAutonomousLitterController:
 
                             self._vision_future = None
                             self._vision_submitted = False
+                            bbox = self._last_crop_bbox or [0.28, 0.24, 0.72, 0.78]
+                            verified_cat = decision["detected_category"]
+                            verified_sub = decision.get("sub_type", verified_cat)
+                            verified_conf = round(float(decision.get("confidence", 0.94)), 3)
+
+                            # Stage 2 COMPLETE: Commit PaliGemma verification onto the item & vision feed
                             self.target_item["inspected_closeup"] = True
+                            self.target_item["verified_category"] = verified_cat
+                            self.target_item["verified_sub_type"] = verified_sub
+                            self.target_item["verified_confidence"] = verified_conf
+                            self.target_item["verified_bbox"] = bbox
+
                             self.latest_vision_feed = {
                                 "robot_id": self.robot_id,
                                 "item_id": self.target_item["id"],
-                                "sub_type": decision.get("sub_type", self.target_item["sub_type"]),
+                                "sub_type": verified_sub,
                                 "distance_m": round(dist_now, 2),
-                                "status": "CLASSIFIED",
-                                "detected_category": decision["detected_category"],
-                                "confidence": decision["confidence"],
+                                "status": "VERIFIED",
+                                "inspected": True,
+                                "detected_category": verified_cat,
+                                "confidence": verified_conf,
+                                "bbox": bbox,
                                 "should_pick_up": decision["should_pick_up"],
                                 "source": decision["source"],
                                 "image_b64": decision.get("image_b64")
@@ -931,8 +1106,8 @@ class SpotAutonomousLitterController:
                                 self.target_item = None
                                 self.task_state = "IDLE_AWAITING_DISPATCH"
                             else:
-                                self.target_item["category"] = decision["detected_category"]
-                                self.target_item["variant"] = decision["detected_category"]
+                                self.target_item["category"] = verified_cat
+                                self.target_item["variant"] = verified_cat
                                 self.task_state = "APPROACH_TRASH"
 
             elif self.task_state == "PICKUP_GRASP":
@@ -1101,7 +1276,7 @@ class SpotAutonomousLitterController:
             ) % (2.0 * math.pi)
 
         # Anti-deadlock progress monitor while navigating (+ struggle counter for Gemma-2 backup)
-        if self.task_state in ("APPROACH_TRASH", "DELIVER_TO_BIN", "RETURN_TO_CAFE", "PATROL_CHECK") and self._escape_timer <= 0.0:
+        if self.task_state in ("APPROACH_TRASH", "DELIVER_TO_BIN", "RETURN_TO_CAFE", "PATROL_PARK") and self._escape_timer <= 0.0:
             self._stuck_timer += dt
             if self._stuck_timer >= 2.2:
                 moved = math.hypot(

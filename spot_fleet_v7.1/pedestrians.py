@@ -509,6 +509,10 @@ class ParkPedestrianCrowd:
             item["state"] = "FREE"
             item["is_collectible"] = True
             item["inspected_closeup"] = False
+            item["verified_category"] = None
+            item["verified_sub_type"] = None
+            item["verified_confidence"] = None
+            item["verified_bbox"] = None
             item["dropped_by"] = grp.group_id
             item["dropped_at_s"] = round(self.sim_time_s, 1)
 

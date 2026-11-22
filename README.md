@@ -1,193 +1,167 @@
-# Highams Park Spot Litter-Picking Robot
+# Highams Park Autonomous Spot Litter-Picking Fleet
 
-A full-scale MuJoCo simulation of **Highams Park** in East London, running an autonomous fleet of Boston Dynamics Spot robots that locate, collect, classify, and deposit litter across real park terrain.
+A full-scale 3D MuJoCo 4.0 simulation of **Highams Park** in East London (`630 m × 1004 m`), running a scalable autonomous fleet (`N ≥ 5`) of Boston Dynamics Spot robots that patrol real footpaths, optically discover litter under strict Fog-of-War, inspect items with cloud vision AI, and sort waste across sloped parkland.
 
 ## Why This Project?
 
-Highams Park is my local park. Like most busy London green spaces, it sees heavy footfall on weekends and warm days, leaving behind clusters of bottles, cans, wrappers, and occasional hazardous waste scattered across grass, footpaths, and slopes.
+Highams Park is my local park. Like most busy London green spaces, it sees heavy footfall on weekends and warm days, leaving behind clusters of bottles, cans, wrappers, and occasional hazardous waste scattered across rolling grass, footpaths, and slopes.
 
-Standard wheeled cleaning robots struggle with uneven parkland, kerbs, and soft ground. This project explores using a coordinated fleet of legged robots (Boston Dynamics Spot) on real-world topography, combining open geospatial data (OpenStreetMap and DEFRA 1 m LiDAR) with multi-robot task allocation, pathfinding, and live telemetry.
+Standard wheeled cleaning robots struggle with uneven parkland, slopes, and soft ground. This project explores using a coordinated fleet of legged robots (Boston Dynamics Spot) on true 1:1 real-world topography, combining open geospatial data (OpenStreetMap and DEFRA 1 m LiDAR DTM) with strict vision-based Fog-of-War discovery, multi-robot Hungarian task allocation, cloud VLM/LLM inference on Modal, and a live tactical mission-control dashboard.
 
-## Features
+## Key Features
 
-- **Real-world 150 m x 150 m park scene:** Generated directly from OpenStreetMap geometry and DEFRA 1 m LiDAR digital terrain model (DTM) data.
-- **Autonomous Spot fleet:** Five or more dynamic Spot robots with four-legged gait control, arm grasping, onboard backpacks, and A* navigation around park obstacles.
-- **Multi-robot task allocation:** Central orchestrator using the Hungarian algorithm to assign litter targets efficiently across the fleet.
-- **Categorised waste and sorting:** Photorealistic litter meshes (Google Scanned Objects) grouped into hazardous, recyclable, and non-recyclable categories with dedicated sorting bins.
-- **Live telemetry dashboard:** Real-time fleet monitoring over ZeroMQ and FastAPI, showing robot positions, task states, backpack loads, deposited counts, and camera feeds.
-- **Optional Isaac Sim support:** Includes a standalone NVIDIA Isaac Sim / Omniverse variant.
+- **Full-Scale 1:1 3D Highams Park (`630 m × 1004 m`):** Generated directly from OpenStreetMap geometry and DEFRA 1 m LiDAR digital terrain model (DTM) data (`z` spanning `-0.85 m` to `+29.99 m`), including Highams Park Lake, River Ching, Humphry's Cafe, playgrounds, woodland, 35 OSM footpaths, and 5 color-coded sorting bin hubs (15 bins).
+- **3D Terrain-Following Spot Fleet (`N ≥ 5`):** Dynamically attached Boston Dynamics Spot robots (`spot_arm.xml`) with continuous 3D elevation tracking, smoothed surface-normal torso pitch/roll alignment, 4-foot ground contact, diagonal-pair trot gait, 7-DOF articulated arm pickup/drop, and 5-item visual back baskets.
+- **Strict Fog-of-War & Physical FOV Optical Discovery:**
+  - The central fleet map (`discovered_trash`) starts **completely empty (`0` known targets)** at launch.
+  - Robots launch into distributed **`PATROL_PARK`** routes Voronoi-partitioned across 35 real OSM footpaths, lakeside promenade, meadow, and woodland sectors so they spread out without bunching up.
+  - Targets are only discovered when they fall within a robot's physical camera frustum: **≤ 15 m range**, **±45° horizontal FOV**, and **unobstructed optical line-of-sight** (occluded by buildings, fences, bin hubs, and tree trunks).
+- **Two-Stage Perception Pipeline (`DETECTED_UNVERIFIED` → `INSPECT_TRASH`):**
+  - **Stage 1 (≤ 15 m):** Registers a rough coordinate anomaly (`DETECTED_UNVERIFIED`) with zero ground-truth class/label leakage so the Hungarian optimizer can dispatch a Spot.
+  - **Stage 2 (`INSPECT_TRASH`, ≤ 1.8 m):** Spot tilts its arm camera down, renders a real `224 × 224` MuJoCo ground crop, computes a pixel-derived bounding box, and runs **Modal Cloud GPU inference** (`google/paligemma-3b-mix-224` + `google/gemma-2-2b-it`) asynchronously via `ThreadPoolExecutor` (keeping the viewer at 60 FPS with automatic local fallback).
+- **Dynamic Park Visitors & Litter Hotspots:** 21 roaming visitors organized into **families**, **couples**, **loners/joggers**, and **rowdy gangs** walk the 3D terrain and dynamically drop real textured Google Scanned Objects litter from a 32-item pool.
+- **Humphry's Cafe Rest Bay & Gemma-2 Backup Calls:**
+  - When a patrol circuit finishes clear with an empty backpack, Spots return behind Humphry's Cafe (`RETURN_TO_CAFE` → `RESTING_AT_CAFE`) and crouch onto glowing charging pads before waking up for periodic patrol sweeps.
+  - Whenever a Spot struggles or gets overwhelmed by a litter cluster/gang hotspot, **Gemma-2-2B-IT** triggers a live backup alert, boosts that zone's priority weight, and mobilizes resting/patrolling Spots from behind the cafe to reinforce at `1.15×` sprint speed.
+- **Live 2D Tactical Fleet Minimap & Telemetry Dashboard:** FastAPI + ZeroMQ SSE web dashboard (`http://127.0.0.1:8000`) featuring a top-of-page HiDPI 2D radar map with park perimeter, lake, 35 OSM footpaths, dynamic `N`-robot headings, unique colors, toggleable `±45° / 15 m` FOV cones, real-time Stage-1 (`?`) / Stage-2 verified target pins, live assignment vector lines, first-person MuJoCo POV streams, and Stage-2 gated PaliGemma bounding-box readouts.
 
 ## Project Preview
 
-| Highams Park satellite view | MuJoCo litter detection crop |
+| Highams Park Procedural Map Texture | MuJoCo Spot Close-Up Litter Crop (`224×224`) |
 |---|---|
-| ![Highams Park satellite view](park_satellite.png) | ![MuJoCo Spot litter detection crop](debug_crops/crop_04_spot_2_litter_11.png) |
-
-The satellite image shows the real park area used as the source map. The crop demonstrates a Spot robot's close-up view of litter in the MuJoCo environment.
+| ![Highams Park procedural OSM map](park_ground_tex.png) | ![MuJoCo Spot litter detection crop](debug_crops/crop_00_spot_4_litter_20.png) |
 
 ## Requirements
 
 - Python 3.10 or newer
-- MuJoCo 4.0
-- NumPy, Pillow
-- SciPy (optional, for terrain smoothing)
-- `rasterio` or `tifffile` (optional, for generating terrain from GeoTIFF)
-- FastAPI, Uvicorn, PyZMQ, and Jinja2 (for the live dashboard)
+- MuJoCo 4.0+
+- NumPy, Pillow, SciPy
+- FastAPI, Uvicorn, PyZMQ, Jinja2 (for the live telemetry dashboard)
+- Modal (optional, for real cloud GPU PaliGemma-3B + Gemma-2-2B-IT inference; falls back locally if unavailable)
+- `rasterio` or `tifffile` (optional, only needed to regenerate terrain from raw LiDAR GeoTIFFs)
 
-Install the primary dependencies:
+Install dependencies:
 
 ```bash
-python -m pip install mujoco numpy pillow scipy fastapi uvicorn pyzmq jinja2
+python -m pip install mujoco numpy pillow scipy fastapi uvicorn pyzmq jinja2 modal
 ```
 
 ## Quick Start: MuJoCo Fleet Simulation
 
-The main supported simulation lives in `spot_fleet_v7.1/`. By default, it launches five Spot robots in the interactive MuJoCo viewer:
+The main simulation lives in `spot_fleet_v7.1/`. By default, it launches 5 Spot robots in `PATROL_PARK` inside the interactive MuJoCo viewer:
 
 ```bash
-python spot_fleet_v7.1\main.py
+python spot_fleet_v7.1/main.py
 ```
 
-### CLI Options
+### Scaling Fleet Size & CLI Options
 
-Run in headless mode for benchmarking or batch runs:
-
-```bash
-python spot_fleet_v7.1\main.py --headless --steps 3600
-```
-
-Adjust fleet size, simulation speed, or disable ZeroMQ telemetry:
+Scale seamlessly to any number of robots (`N ≥ 5`) via `--robots` (or edit `NUM_ROBOTS` in `spot_fleet_v7.1/spot_config.py`):
 
 ```bash
-python spot_fleet_v7.1\main.py --robots 10 --speed 2.0
-python spot_fleet_v7.1\main.py --robots 5 --headless --steps 7200 --no-zmq
+python spot_fleet_v7.1/main.py --robots 8
+python spot_fleet_v7.1/main.py --robots 10 --speed 2.0
+python spot_fleet_v7.1/main.py --headless --steps 3600
+python spot_fleet_v7.1/main.py --robots 5 --headless --steps 7200 --no-zmq
 ```
 
 ### Viewer Controls
 
 | Key | Action |
 | --- | --- |
-| `[` / `]` | Cycle between overview and predefined park cameras |
-| `P` | Pause or resume the fleet |
-| `R` | Reset robots and litter |
+| `[` / `]` | Cycle cameras (`overview`, `top_down`, `lakeside_bins`, `cafe_plaza`, `meadow_ridge`, `cafe_rest_bay`, and each `spot_N_front_cam`) |
+| `P` | Pause or resume autonomous fleet |
+| `R` | Reset robots, visitors, Fog-of-War discovery map, and litter |
 
-## Live Telemetry Dashboard
+## Live Telemetry Dashboard & Tactical Minimap
 
-1. Start the simulation in one terminal:
+1. Start the MuJoCo simulation in one terminal:
 
 ```bash
-python spot_fleet_v7.1\main.py
+python spot_fleet_v7.1/main.py
 ```
 
-2. Start the dashboard in a second terminal:
+2. Start the FastAPI dashboard in a second terminal:
 
 ```bash
-python -m pip install fastapi uvicorn pyzmq jinja2
-python spot_fleet_v7.1\dashboard.py
+python spot_fleet_v7.1/dashboard.py
 ```
 
 3. Open `http://127.0.0.1:8000` in your browser.
 
-The dashboard subscribes to live JSON telemetry over ZeroMQ at `tcp://127.0.0.1:5555` and displays robot positions, task states, active targets, backpack contents, deposited litter counts, and camera feeds.
+The dashboard fetches static park geometry (zero litter) from `/map_geometry` and streams live ZeroMQ telemetry (`tcp://127.0.0.1:5555`) over SSE (`/events`), rendering the live 2D Fog-of-War tactical radar, assignment vectors, Gemma-2 zone weights & backup alerts, live first-person robot POV feeds, and Stage-2 PaliGemma inspection results.
+
+## Optional: Modal Cloud GPU Inference (PaliGemma-3B + Gemma-2-2B-IT)
+
+To run real pixel-based PaliGemma-3B waste classification and Gemma-2-2B-IT fleet strategy/backup calls on Modal cloud GPUs (`A10G` / `L4` / `L40S` with persistent Hugging Face weight caching):
+
+1. Ensure you have a Modal secret named `huggingface-secret` containing your `HF_TOKEN` (with access granted to `google/paligemma-3b-mix-224` and `google/gemma-2-2b-it`).
+2. Deploy the Modal inference app:
+
+```bash
+python -m modal deploy spot_fleet_v7.1/modal_ai.py
+```
+
+3. *(Optional)* Pre-warm the container and run a quick smoke test before launching `main.py`:
+
+```bash
+python -m modal run spot_fleet_v7.1/modal_ai.py
+```
+
+If Modal is not deployed or unreachable, `edge_ai.py` automatically falls back to local heuristics without blocking the simulation.
 
 ## Building or Regenerating the Park
 
-Pre-generated park assets are already included in the repository, so you do not need to run the builder for normal simulation runs.
-
-To regenerate the scene from the raw mapping data:
-
-```bash
-python -m pip install numpy pillow scipy
-python build_park.py
-```
-
-For optional LiDAR raster support:
-
-```bash
-python -m pip install rasterio
-```
-
-### Generation Options
+Pre-generated full-scale park assets are already included in the repository, so you do not need to run the builder for normal runs. To regenerate the scene from the raw mapping data in `mapping data/`:
 
 ```bash
 python build_park.py --litter 56 --tex-size 2048 --hfield-res 257
-python build_park.py --mapping-dir "mapping data" --osm "mapping data\highams_park.osm"
 ```
 
-The generator automatically discovers OSM and DEFRA DTM files under `mapping data/` and outputs:
+This outputs `park.xml`, `park_heightfield.npy`, `park_heightfield.json`, `park_ground_tex.png`, `park_litter.json`, `park_bins.json`, and `park_obstacles.json`.
 
-- `park.xml`
-- `park_heightfield.npy` and `park_heightfield.json`
-- `park_litter.json`
-- `park_bins.json`
-- `park_obstacles.json`
-- `park_satellite.png`
-- `park_ground_tex.png` (when enabled)
-
-## Litter Assets
-
-Download and extract the Google Scanned Objects litter meshes into `assets/litter/`:
+To re-download Google Scanned Objects litter meshes into `assets/litter/`:
 
 ```bash
 python download_gso_litter.py
 ```
 
-The downloaded assets cover three waste categories:
-
-- **HAZARDOUS:** Medicine bottle, electronic waste
-- **RECYCLABLE:** Glass bottle, metal can, glass jar, cardboard box
-- **NON_RECYCLABLE:** Disposable cup, candy wrapper
+Categories covered:
+- **HAZARDOUS:** Medicine bottle, e-waste computer mouse
+- **RECYCLABLE:** Glass bottle, metal coffee tin, glass coffee jar, cardboard box
+- **NON_RECYCLABLE:** Disposable takeaway cup, candy bar wrapper
 
 ## Repository Layout
 
 | Path | Purpose |
 | --- | --- |
-| `build_park.py` | Generates the MuJoCo park scene and JSON asset metadata |
-| `download_gso_litter.py` | Downloads and extracts Google Scanned Objects litter meshes |
-| `park.xml` | Generated MuJoCo scene |
-| `park_heightfield.npy` | 150 m terrain heightfield |
-| `park_litter.json` | Generated litter positions and categories |
-| `park_bins.json` | Sorting-bin locations |
-| `park_obstacles.json` | Park boundaries and obstacle geometry |
-| `mapping data/` | OpenStreetMap and DEFRA LiDAR inputs |
-| `assets/litter/` | Photorealistic litter meshes and textures |
-| `mujoco_menagerie/` | Third-party MuJoCo robot assets, including Spot |
-| `spot_fleet_v7.1/` | MuJoCo fleet controller and live dashboard |
+| `build_park.py` | Full-scale 1:1 3D Highams Park MuJoCo builder (OSM + DEFRA 1 m LiDAR DTM) |
+| `download_gso_litter.py` | Downloads and extracts Google Scanned Objects litter meshes & textures |
+| `park.xml` | Generated MuJoCo 4.0 scene with 3D `<hfield>` |
+| `park_heightfield.npy` / `.json` | Full-scale `630 m × 1004 m` elevation grid and projection metadata |
+| `park_ground_tex.png` | `2048 × 2048` procedural OSM top-down ground texture |
+| `park_litter.json` / `park_bins.json` / `park_obstacles.json` | Ground-truth litter spawns, 15 sorting bins, park perimeter, lake, and obstacles |
+| `mapping data/` | Raw OpenStreetMap (`highams_park.osm`) and DEFRA LiDAR DTM inputs |
+| `assets/litter/` | Photorealistic GSO litter `.obj` meshes and textures |
+| `mujoco_menagerie/` | MuJoCo Menagerie Boston Dynamics Spot (`spot_arm.xml`) assets |
+| `spot_fleet_v7.1/` | MuJoCo fleet controller, cloud AI bridge, pedestrian crowd, and live dashboard |
 
 ### Key Fleet Components (`spot_fleet_v7.1/`)
 
-- `main.py`: Interactive and headless simulation entry point.
-- `environment.py`: Scene assembly, terrain sampling, and obstacle map.
-- `robot.py`: Spot gait, A* navigation, arm motion, and litter-picking state machine.
-- `orchestrator.py`: Hungarian task assignment and ZeroMQ telemetry publishing.
-- `dashboard.py`: Live FastAPI / Server-Sent Events (SSE) dashboard.
-- `spot_config.py`: Robot count, backpack capacity, camera presets, workspace paths, and model settings.
-- `spot_fleet_standalone.py`: NVIDIA Isaac Sim / Omniverse standalone variant.
-
-## Optional Isaac Sim Version
-
-`spot_fleet_v7.1/spot_fleet_standalone.py` is built for NVIDIA Isaac Sim's Script Editor. Open the file inside Isaac Sim, execute it, and press **PLAY**.
-
-This variant runs inside the Isaac Sim / Omniverse Python environment and requires Isaac Sim modules (`omni.usd`, `pxr`, `carb`). It is completely separate from the standard MuJoCo entry point.
+- `main.py`: Interactive and headless simulation entry point (`--robots`, `--speed`, `--headless`, `--steps`, `--no-zmq`).
+- `environment.py`: Dynamic `MjSpec` assembly (Spot fleet + back baskets + Cafe Rest Bay + dynamic litter pool), O(1) bilinear 3D terrain height/normal lookup, OSM footpath parser, optical LOS occlusion raycaster, and Voronoi patrol route generator.
+- `robot.py`: 3D terrain-following Spot controller, cached grid A*, `PATROL_PARK` sweeping, physical `±45° / 15 m` FOV scanner, two-stage `INSPECT_TRASH` with pixel-derived bounding boxes, 7-DOF arm pickup/sorting, and Humphry's Cafe rest crouch animation.
+- `orchestrator.py`: Strict Fog-of-War `discovered_trash` manager, Hungarian optimizer, periodic cafe patrol dispatch, Gemma-2 backup call coordinator, live POV renderer, and 15 Hz ZeroMQ telemetry publisher.
+- `pedestrians.py`: 21 roaming park visitors (families, couples, loners/joggers, and litter-dropping gangs) following 3D terrain.
+- `modal_ai.py`: Modal cloud GPU app hosting warm `PaliGemma-3B` + `Gemma-2-2B-IT` endpoints for 2-stage vision classification and zone strategy / backup calls.
+- `edge_ai.py`: Non-blocking `ThreadPoolExecutor` bridge to Modal GPU with seamless local heuristic fallback.
+- `dashboard.py` & `templates/index.html`: FastAPI + SSE live web dashboard featuring the top-of-page 2D Tactical Fleet Minimap, FOV cones, live assignment vectors, and per-robot PaliGemma cards.
+- `spot_config.py`: Central configuration for fleet size (`NUM_ROBOTS`), backpack capacity, FOV parameters, Cafe Rest Bay, dynamic colors, and model IDs.
+- `spot_fleet_standalone.py`: Optional NVIDIA Isaac Sim / Omniverse standalone variant.
 
 ## Troubleshooting
 
-**MuJoCo viewer does not open**
-Upgrade MuJoCo and test a short headless run to verify the physics backend:
-
-```bash
-python -m pip install --upgrade mujoco
-python spot_fleet_v7.1\main.py --headless --steps 60
-```
-
-**Missing generated park files**
-Run `python build_park.py` from the repository root. The builder automatically discovers the OSM and LiDAR files inside `mapping data/`.
-
-**Missing Boston Dynamics Spot model**
-Ensure the MuJoCo Menagerie Spot asset is present at:
-`mujoco_menagerie\boston_dynamics_spot\spot_arm.xml`
-
-**Dashboard is not updating**
-- Confirm the MuJoCo simulation is actively running.
-- Check that the dashboard is listening on port `8000` and port `5555` is free for ZeroMQ.
-- Only pass `--no-zmq` to `main.py` if you intentionally want to disable telemetry.
+- **MuJoCo viewer does not open:** Upgrade MuJoCo (`python -m pip install --upgrade mujoco`) and verify with `python spot_fleet_v7.1/main.py --headless --steps 60 --no-zmq`.
+- **Missing Boston Dynamics Spot model:** Ensure `mujoco_menagerie/boston_dynamics_spot/spot_arm.xml` is present.
+- **Dashboard is not updating:** Confirm `main.py` is running without `--no-zmq`, port `5555` is free for ZeroMQ, and port `8000` is free for FastAPI.
+- **Modal GPU cold starts or fallback:** Run `python -m modal deploy spot_fleet_v7.1/modal_ai.py` first; while a container warms up (or if offline), the simulation continues smoothly at 60 FPS using local fallbacks.

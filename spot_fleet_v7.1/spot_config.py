@@ -49,6 +49,53 @@ STRUGGLE_ZONE_BACKLOG: int = 4
 STRUGGLE_LOCAL_RADIUS_M: float = 48.0
 BACKUP_CALL_COOLDOWN_S: float = 12.0
 
+# Strict Fog-of-War Optical Camera Discovery (Stage 1 -> Stage 2)
+CAMERA_FOV_RANGE_M: float = 15.0        # Realistic optical line-of-sight discovery range
+CAMERA_FOV_HALF_ANGLE_DEG: float = 45.0 # +/- 45 deg horizontal camera cone (90 deg total FOV)
+INSPECT_TRIGGER_DIST_M: float = 1.80    # Close-range distance to trigger Stage 2 INSPECT_TRASH
+PATROL_WAYPOINTS_BEFORE_REST: int = 4   # Patrol checkpoints before resting behind Humphry's Cafe
+
+# Distinct, high-contrast robot colors for dynamic N >= 5 fleet minimap & HUD
+ROBOT_COLOR_PALETTE: Tuple[str, ...] = (
+    "#00e5ff",  # spot_0: electric cyan
+    "#ff9f1c",  # spot_1: amber gold
+    "#a855f7",  # spot_2: vivid purple
+    "#22c55e",  # spot_3: emerald green
+    "#f43f5e",  # spot_4: coral rose
+    "#38bdf8",  # spot_5: sky blue
+    "#facc15",  # spot_6: bright yellow
+    "#fb7185",  # spot_7: pink
+    "#34d399",  # spot_8: mint
+    "#c084fc",  # spot_9: lavender
+    "#fb923c",  # spot_10: tangerine
+    "#2dd4bf",  # spot_11: teal
+)
+
+
+def get_robot_color(index: int) -> str:
+    """Returns a deterministic vibrant color hex string for any robot index (supports any N)."""
+    if 0 <= index < len(ROBOT_COLOR_PALETTE):
+        return ROBOT_COLOR_PALETTE[index]
+    # Golden-angle hue spacing for arbitrary N > 12
+    hue = (index * 137.508) % 360.0
+    # Convert HSL(hue, 85%, 60%) -> hex
+    c = (1.0 - abs(2.0 * 0.60 - 1.0)) * 0.85
+    x = c * (1.0 - abs((hue / 60.0) % 2.0 - 1.0))
+    m = 0.60 - c / 2.0
+    if hue < 60:
+        r, g, b = c, x, 0.0
+    elif hue < 120:
+        r, g, b = x, c, 0.0
+    elif hue < 180:
+        r, g, b = 0.0, c, x
+    elif hue < 240:
+        r, g, b = 0.0, x, c
+    elif hue < 300:
+        r, g, b = x, 0.0, c
+    else:
+        r, g, b = c, 0.0, x
+    return f"#{int((r + m) * 255):02x}{int((g + m) * 255):02x}{int((b + m) * 255):02x}"
+
 # Visual Storage Basket attached behind Spot's arm mount (local `body` frame)
 # Torso spans x in [-0.43, +0.44], y in [-0.12, +0.12], top z = +0.094
 # Arm base sits forward at x = +0.292, z = +0.188
@@ -78,6 +125,7 @@ PARK_XML_PATH: Path = WORKSPACE_ROOT / "park.xml"
 PARK_LITTER_JSON: Path = WORKSPACE_ROOT / "park_litter.json"
 PARK_BINS_JSON: Path = WORKSPACE_ROOT / "park_bins.json"
 PARK_OBSTACLES_JSON: Path = WORKSPACE_ROOT / "park_obstacles.json"
+OSM_HIGHAMS_PARK_PATH: Path = WORKSPACE_ROOT / "mapping data" / "highams_park.osm"
 SPOT_ARM_XML_PATH: Path = (
     WORKSPACE_ROOT / "mujoco_menagerie" / "boston_dynamics_spot" / "spot_arm.xml"
 )

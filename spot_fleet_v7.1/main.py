@@ -42,7 +42,7 @@ from edge_ai import EdgeAI_RoboticsBridge
 from environment import build_mujoco_fleet_scene
 from orchestrator import FleetOrchestrator
 from robot import SpotAutonomousLitterController
-from spot_config import BACKPACK_CAPACITY, NUM_ROBOTS, SIM_DT
+from spot_config import BACKPACK_CAPACITY, NUM_ROBOTS, SIM_DT, get_robot_color
 
 
 def create_fleet_simulation(num_robots: int = NUM_ROBOTS, enable_zmq: bool = True):
@@ -54,9 +54,11 @@ def create_fleet_simulation(num_robots: int = NUM_ROBOTS, enable_zmq: bool = Tru
     edge_ai_bridge = EdgeAI_RoboticsBridge()
 
     cafe_slots = getattr(obstacle_map, "cafe_rest_slots", None) or []
+    patrol_routes = getattr(obstacle_map, "patrol_routes", None) or []
     controllers: List[SpotAutonomousLitterController] = []
     for idx, (robot_id, spawn_xyz, spawn_yaw_deg) in enumerate(spawn_specs):
         rest_slot = cafe_slots[idx] if idx < len(cafe_slots) else None
+        route = patrol_routes[idx] if idx < len(patrol_routes) else None
         ctrl = SpotAutonomousLitterController(
             model=model,
             data=data,
@@ -69,6 +71,8 @@ def create_fleet_simulation(num_robots: int = NUM_ROBOTS, enable_zmq: bool = Tru
             edge_ai_bridge=edge_ai_bridge,
             fleet_controllers=controllers,
             cafe_rest_slot=rest_slot,
+            patrol_route=route,
+            color_hex=get_robot_color(idx),
         )
         controllers.append(ctrl)
 
@@ -86,14 +90,12 @@ def create_fleet_simulation(num_robots: int = NUM_ROBOTS, enable_zmq: bool = Tru
     # Initial forward pass so initial viewer frame is crisp
     mujoco.mj_forward(model, data)
 
-    active_litter = sum(1 for i in items_list if i["state"] != "POOL_HIDDEN")
-    pool_litter = sum(1 for i in items_list if i["state"] == "POOL_HIDDEN")
     n_peds = len(orchestrator.pedestrians.agents) if orchestrator.pedestrians is not None else 0
+    n_paths = len(getattr(obstacle_map, "footpaths", []) or [])
     print(
-        f"[SpotFleet v7.1 MuJoCo] Ready! {len(controllers)} Spots "
-        f"(backpack={BACKPACK_CAPACITY}, Cafe Rest Bay behind Humphry's Cafe) | "
-        f"{active_litter} initial litter (+{pool_litter} dynamic drop pool) | "
-        f"{n_peds} park visitors (families, couples, loners, gangs) | {len(bins_list)} sorting bins"
+        f"[SpotFleet v7.1 MuJoCo] Ready! {len(controllers)} Spots in PATROL_PARK "
+        f"(STRICT Fog-of-War: 0 known targets at launch | 15m +/-45deg FOV optical discovery) | "
+        f"{n_paths} OSM footpaths | {n_peds} park visitors | {len(bins_list)} sorting bins"
     )
     return model, data, orchestrator
 
@@ -107,7 +109,9 @@ def run_headless(num_robots: int, steps: int, enable_zmq: bool) -> None:
             if (step_idx + 1) % 600 == 0:
                 binned = sum(b["collected"] for b in orchestrator.bins)
                 carried = sum(len(c.backpack) for c in orchestrator.controllers)
-                free = sum(1 for i in orchestrator.items if i["state"] == "FREE")
+                disc_active = len(orchestrator.discovered_trash)
+                disc_total = orchestrator.total_discovered_count
+                patrolling = sum(1 for c in orchestrator.controllers if c.task_state == "PATROL_PARK")
                 resting = sum(
                     1 for c in orchestrator.controllers
                     if c.task_state in ("RESTING_AT_CAFE", "RETURN_TO_CAFE")
@@ -119,8 +123,9 @@ def run_headless(num_robots: int, steps: int, enable_zmq: bool) -> None:
                 )
                 print(
                     f"  [t={orchestrator.sim_time_s:5.1f}s] "
-                    f"free={free:2d} | carried={carried:2d} | binned={binned:2d} | "
-                    f"ped_drops={dropped:2d} | cafe_rest={resting} | backups={orchestrator.total_backup_calls}"
+                    f"discovered={disc_total:2d} (active_pins={disc_active:2d}) | "
+                    f"carried={carried:2d} | binned={binned:2d} | "
+                    f"patrol={patrolling} | cafe_rest={resting} | ped_drops={dropped:2d} | backups={orchestrator.total_backup_calls}"
                 )
     finally:
         elapsed = time.perf_counter() - t0
@@ -134,7 +139,8 @@ def run_headless(num_robots: int, steps: int, enable_zmq: bool) -> None:
         )
         print(
             f"[Headless Summary] {steps} ticks in {elapsed:.2f}s ({fps:.1f} FPS) | "
-            f"binned={binned}, carried={carried}, ped_drops={dropped}, backup_calls={orchestrator.total_backup_calls}"
+            f"discovered={orchestrator.total_discovered_count}, binned={binned}, carried={carried}, "
+            f"ped_drops={dropped}, backup_calls={orchestrator.total_backup_calls}"
         )
         orchestrator.shutdown()
 
