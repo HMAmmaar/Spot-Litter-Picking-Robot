@@ -379,6 +379,8 @@
       <div class="metric-pill"><span>Next Gemma-2 Strategy:</span><strong id="next-strat">30.0s</strong></div>
       <div class="metric-pill"><span>Free Litter:</span><strong id="free-trash">0</strong></div>
       <div class="metric-pill"><span>Total Sorted:</span><strong id="total-binned">0</strong></div>
+      <div class="metric-pill"><span>Cafe Rest:</span><strong id="cafe-rest">0</strong></div>
+      <div class="metric-pill"><span>Visitors / Drops:</span><strong id="ped-stats">0 / 0</strong></div>
       <div id="conn-badge" class="status-badge">
         <span class="dot"></span>
         <span id="conn-text">AWAITING ZMQ (PORT 5555)</span>
@@ -397,6 +399,7 @@
       </span>
     </div>
     <div class="zones-grid" id="zones-container"></div>
+    <div id="backup-banner" style="display:none; margin-top:12px; padding:10px 14px; border-radius:8px; background:rgba(245,158,11,0.14); border:1px solid rgba(245,158,11,0.5); color:#fde68a; font-size:0.84rem; font-family:'JetBrains Mono', monospace;"></div>
   </section>
 
   <section class="fleet-grid" id="fleet-container"></section>
@@ -499,6 +502,22 @@
       if (data.fleet_totals) {
         document.getElementById("free-trash").textContent = data.fleet_totals.remaining_free_trash ?? 0;
         document.getElementById("total-binned").textContent = data.fleet_totals.total_binned ?? 0;
+        const cafeEl = document.getElementById("cafe-rest");
+        if (cafeEl) cafeEl.textContent = data.fleet_totals.resting_at_cafe ?? 0;
+      }
+
+      if (data.pedestrians) {
+        const pedEl = document.getElementById("ped-stats");
+        if (pedEl) {
+          pedEl.textContent = `${data.pedestrians.total_pedestrians ?? 0} / ${data.pedestrians.total_dropped_litter ?? 0}`;
+        }
+      }
+
+      const bBanner = document.getElementById("backup-banner");
+      if (bBanner && data.backup_alert && data.backup_alert.target_zone) {
+        const ba = data.backup_alert;
+        bBanner.style.display = "block";
+        bBanner.textContent = `GEMMA-2 BACKUP @ t=${ba.sim_time_s}s: ${ba.reason} -> Dispatched ${(ba.dispatched_robots || []).join(", ")} to ${ba.target_zone}`;
       }
 
       if (data.strategy) {
@@ -524,7 +543,8 @@
           }
           const pEl = document.getElementById(`z-peds-${z}`);
           const tEl = document.getElementById(`z-trash-${z}`);
-          if (pEl) pEl.textContent = `Pedestrians: ${st.pedestrians ?? 0}`;
+          const gangSuffix = (st.gang_members ?? 0) > 0 ? ` (Gangs: ${st.gang_members})` : "";
+          if (pEl) pEl.textContent = `Visitors: ${st.pedestrians ?? 0}${gangSuffix}`;
           if (tEl) tEl.textContent = `Trash Items: ${st.trash_items ?? 0}`;
         });
       }

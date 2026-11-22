@@ -245,33 +245,48 @@ class SpotFleetInference:
         }
 
     @modal.method()
-    def compute_zone_weights(self, zone_summary: Dict[str, Dict[str, int]]) -> Dict[str, Any]:
+    def compute_zone_weights(self, zone_summary: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
         """
         Prompts Gemma-2-2B-IT for intuitive 1-10 zone priority scores (10 = clean urgently,
-        1 = low priority / avoid), then converts them cleanly into Hungarian cost multipliers
-        (0.55x for urgent high-litter zones up to 1.45x for empty/crowded zones).
+        1 = low priority) AND backup dispatch recommendations when a robot is struggling
+        or a gang creates a litter hotspot. Converts priorities cleanly into Hungarian
+        cost multipliers (0.45x for urgent backup zones up to 1.45x for empty zones).
         """
         zone_names = list(zone_summary.keys())
         sentences = []
+        any_struggling = False
         for z_name, stats in zone_summary.items():
             p_cnt = int(stats.get("pedestrians", 0))
+            g_cnt = int(stats.get("gang_members", 0))
             t_cnt = int(stats.get("trash_items", 0))
-            sentences.append(f"{z_name}: {t_cnt} litter items, {p_cnt} pedestrians")
+            s_cnt = int(stats.get("struggling_robots", 0))
+            if s_cnt > 0:
+                any_struggling = True
+            extra = ""
+            if g_cnt > 0:
+                extra += f", {g_cnt} gang members dropping litter"
+            if s_cnt > 0:
+                extra += f", {s_cnt} STRUGGLING robot needing backup"
+            sentences.append(f"{z_name}: {t_cnt} litter items, {p_cnt} pedestrians{extra}")
         summary_text = "; ".join(sentences)
 
         prompt = (
             f"Current park zone status: {summary_text}.\n"
             "You are the fleet strategist for autonomous park litter-collection robots. "
-            f"Output ONLY a valid JSON object with key \"priorities\" mapping each zone "
-            f"({', '.join(zone_names)}) to an integer priority from 1 to 10 "
-            "(10 = highest urgency with the most litter and fewest pedestrians; "
-            "1 = lowest urgency with 0 litter or many pedestrians)."
+            "If a robot is STRUGGLING or a gang is dropping lots of litter in a zone, "
+            "give that zone priority 10 and request backup robots.\n"
+            "Output ONLY a valid JSON object with:\n"
+            f"- \"priorities\": object mapping each zone ({', '.join(zone_names)}) to an integer 1..10\n"
+            "- \"backup_zone\": zone name needing urgent reinforcement (or null if none)\n"
+            "- \"extra_robots\": integer 0..3 of extra robots to send from the cafe rest bay\n"
+            "- \"reason\": brief 6-word explanation"
         )
 
         with self._gpu_lock:
-            decoded = self._run_gemma(prompt, max_new_tokens=128)
+            decoded = self._run_gemma(prompt, max_new_tokens=160)
 
         validated: Dict[str, float] = {}
+        backup_call: Dict[str, Any] = {"needed": False, "target_zone": None, "extra_robots": 0, "reason": ""}
         parsed_ok = False
         json_match = re.search(r"\{.*\}", decoded, re.DOTALL)
         if json_match:
@@ -281,23 +296,49 @@ class SpotFleetInference:
                 if isinstance(raw_prios, dict):
                     for z in zone_names:
                         prio = max(1.0, min(10.0, float(raw_prios.get(z, 5.0))))
-                        # Convert 1-10 priority -> Hungarian cost multiplier:
-                        # priority 10 -> 0.55x (highest dispatch priority), priority 1 -> 1.45x
-                        weight = 1.55 - 0.10 * prio
-                        validated[z] = round(max(0.50, min(2.50, weight)), 2)
+                        weight = 1.55 - 0.105 * prio
+                        validated[z] = round(max(0.45, min(2.50, weight)), 2)
                     parsed_ok = True
+                bz = parsed.get("backup_zone")
+                er = int(parsed.get("extra_robots", 0) or 0)
+                if isinstance(bz, str) and bz in zone_names and er > 0:
+                    backup_call = {
+                        "needed": True,
+                        "target_zone": bz,
+                        "extra_robots": max(1, min(3, er)),
+                        "reason": str(parsed.get("reason", "Gemma-2 hotspot reinforcement"))[:90],
+                    }
             except Exception:
                 parsed_ok = False
 
         if not parsed_ok:
             for z, stats in zone_summary.items():
                 p_cnt = int(stats.get("pedestrians", 0))
+                g_cnt = int(stats.get("gang_members", 0))
                 t_cnt = int(stats.get("trash_items", 0))
-                mod = 1.0 + (p_cnt * 0.40) - min(0.45, t_cnt * 0.07)
-                validated[z] = round(max(0.50, min(3.00, mod)), 2)
+                s_cnt = int(stats.get("struggling_robots", 0))
+                mod = 1.0 + (p_cnt * 0.08) - min(0.50, t_cnt * 0.07) - (0.20 if s_cnt > 0 else 0.0) - (0.10 if g_cnt > 0 else 0.0)
+                validated[z] = round(max(0.45, min(2.50, mod)), 2)
+
+        if any_struggling and not backup_call["needed"]:
+            worst_z = max(
+                zone_names,
+                key=lambda z: (
+                    int(zone_summary[z].get("struggling_robots", 0)) * 10
+                    + int(zone_summary[z].get("trash_items", 0))
+                    + int(zone_summary[z].get("gang_members", 0)) * 2
+                ),
+            )
+            backup_call = {
+                "needed": True,
+                "target_zone": worst_z,
+                "extra_robots": 2,
+                "reason": f"Reinforcing struggling robot in {worst_z}",
+            }
 
         return {
             "zone_weights": validated,
+            "backup_call": backup_call,
             "raw_response": decoded,
             "parsed_json": parsed_ok,
             "source": f"modal:{STRATEGY_MODEL_ID}" if parsed_ok else f"modal-fallback:{STRATEGY_MODEL_ID}",

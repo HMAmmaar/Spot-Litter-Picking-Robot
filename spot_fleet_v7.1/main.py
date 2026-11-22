@@ -53,8 +53,10 @@ def create_fleet_simulation(num_robots: int = NUM_ROBOTS, enable_zmq: bool = Tru
 
     edge_ai_bridge = EdgeAI_RoboticsBridge()
 
+    cafe_slots = getattr(obstacle_map, "cafe_rest_slots", None) or []
     controllers: List[SpotAutonomousLitterController] = []
-    for robot_id, spawn_xyz, spawn_yaw_deg in spawn_specs:
+    for idx, (robot_id, spawn_xyz, spawn_yaw_deg) in enumerate(spawn_specs):
+        rest_slot = cafe_slots[idx] if idx < len(cafe_slots) else None
         ctrl = SpotAutonomousLitterController(
             model=model,
             data=data,
@@ -66,6 +68,7 @@ def create_fleet_simulation(num_robots: int = NUM_ROBOTS, enable_zmq: bool = Tru
             items_list=items_list,
             edge_ai_bridge=edge_ai_bridge,
             fleet_controllers=controllers,
+            cafe_rest_slot=rest_slot,
         )
         controllers.append(ctrl)
 
@@ -83,10 +86,14 @@ def create_fleet_simulation(num_robots: int = NUM_ROBOTS, enable_zmq: bool = Tru
     # Initial forward pass so initial viewer frame is crisp
     mujoco.mj_forward(model, data)
 
+    active_litter = sum(1 for i in items_list if i["state"] != "POOL_HIDDEN")
+    pool_litter = sum(1 for i in items_list if i["state"] == "POOL_HIDDEN")
+    n_peds = len(orchestrator.pedestrians.agents) if orchestrator.pedestrians is not None else 0
     print(
         f"[SpotFleet v7.1 MuJoCo] Ready! {len(controllers)} Spots "
-        f"(backpack capacity={BACKPACK_CAPACITY}) | {len(items_list)} litter items | "
-        f"{len(bins_list)} sorting bins"
+        f"(backpack={BACKPACK_CAPACITY}, Cafe Rest Bay behind Humphry's Cafe) | "
+        f"{active_litter} initial litter (+{pool_litter} dynamic drop pool) | "
+        f"{n_peds} park visitors (families, couples, loners, gangs) | {len(bins_list)} sorting bins"
     )
     return model, data, orchestrator
 
@@ -101,18 +108,33 @@ def run_headless(num_robots: int, steps: int, enable_zmq: bool) -> None:
                 binned = sum(b["collected"] for b in orchestrator.bins)
                 carried = sum(len(c.backpack) for c in orchestrator.controllers)
                 free = sum(1 for i in orchestrator.items if i["state"] == "FREE")
+                resting = sum(
+                    1 for c in orchestrator.controllers
+                    if c.task_state in ("RESTING_AT_CAFE", "RETURN_TO_CAFE")
+                )
+                dropped = (
+                    orchestrator.pedestrians.total_dropped_litter
+                    if orchestrator.pedestrians is not None
+                    else 0
+                )
                 print(
                     f"  [t={orchestrator.sim_time_s:5.1f}s] "
-                    f"free={free:2d} | carried={carried:2d} | binned={binned:2d}/{len(orchestrator.items)}"
+                    f"free={free:2d} | carried={carried:2d} | binned={binned:2d} | "
+                    f"ped_drops={dropped:2d} | cafe_rest={resting} | backups={orchestrator.total_backup_calls}"
                 )
     finally:
         elapsed = time.perf_counter() - t0
         fps = steps / max(1e-6, elapsed)
         binned = sum(b["collected"] for b in orchestrator.bins)
         carried = sum(len(c.backpack) for c in orchestrator.controllers)
+        dropped = (
+            orchestrator.pedestrians.total_dropped_litter
+            if orchestrator.pedestrians is not None
+            else 0
+        )
         print(
             f"[Headless Summary] {steps} ticks in {elapsed:.2f}s ({fps:.1f} FPS) | "
-            f"binned={binned}/{len(orchestrator.items)}, carried={carried}"
+            f"binned={binned}, carried={carried}, ped_drops={dropped}, backup_calls={orchestrator.total_backup_calls}"
         )
         orchestrator.shutdown()
 
@@ -127,12 +149,21 @@ def run_interactive(num_robots: int, speed: float, enable_zmq: bool) -> None:
             data,
             key_callback=orchestrator.handle_key,
         ) as viewer:
-            # Start with a wide angled overview across Highams Park
+            # Start with a wide angled overview across Highams Park (adapts to full-scale 3D terrain)
             viewer.cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-            viewer.cam.lookat[:] = [-3.0, -1.0, 0.5]
-            viewer.cam.distance = 72.0
-            viewer.cam.azimuth = 132.0
-            viewer.cam.elevation = -30.0
+            if model.stat.extent > 200.0 and orchestrator.controllers:
+                cx = sum(c.pos_x for c in orchestrator.controllers) / len(orchestrator.controllers)
+                cy = sum(c.pos_y for c in orchestrator.controllers) / len(orchestrator.controllers)
+                cz = sum(c.pos_z for c in orchestrator.controllers) / len(orchestrator.controllers)
+                viewer.cam.lookat[:] = [cx, cy, cz]
+                viewer.cam.distance = 220.0
+                viewer.cam.azimuth = 132.0
+                viewer.cam.elevation = -28.0
+            else:
+                viewer.cam.lookat[:] = [-3.0, -1.0, 0.5]
+                viewer.cam.distance = 72.0
+                viewer.cam.azimuth = 132.0
+                viewer.cam.elevation = -30.0
 
             dt_wall = SIM_DT / max(0.1, speed)
             while viewer.is_running():

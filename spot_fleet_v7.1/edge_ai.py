@@ -80,9 +80,10 @@ class EdgeAI_RoboticsBridge:
         self._modal_warm: bool = False
         self._modal_error_logged: bool = False
 
-        # Non-blocking strategy future + cached latest Modal Gemma-2 weights
+        # Non-blocking strategy future + cached latest Modal Gemma-2 weights & backup calls
         self._strategy_future: Optional[concurrent.futures.Future] = None
         self._cached_zone_weights: Optional[Dict[str, float]] = None
+        self._cached_backup_call: Optional[Dict[str, Any]] = None
         self._cached_strategy_source: str = f"fallback-local:{self.strategy_model_id}"
 
         self._connect_modal()
@@ -214,9 +215,18 @@ class EdgeAI_RoboticsBridge:
         computed_weights: Dict[str, float] = {}
         for zone_name, stats in global_fleet_summary.items():
             p_cnt = stats.get("pedestrians", 0)
+            g_cnt = stats.get("gang_members", 0)
             t_cnt = stats.get("trash_items", 0)
-            modifier = 1.0 + (p_cnt * 0.40) - min(0.45, t_cnt * 0.07)
-            computed_weights[zone_name] = round(max(0.50, min(3.00, modifier)), 2)
+            s_cnt = stats.get("struggling_robots", 0)
+            # Prioritize heavy litter, gang hotspots, and struggling robots!
+            modifier = (
+                1.0
+                + (p_cnt * 0.08)
+                - min(0.50, t_cnt * 0.07)
+                - (0.22 if s_cnt > 0 else 0.0)
+                - (0.10 if g_cnt > 0 and t_cnt > 0 else 0.0)
+            )
+            computed_weights[zone_name] = round(max(0.45, min(2.50, modifier)), 2)
         return computed_weights, f"fallback-local:{self.strategy_model_id}"
 
     def _local_fallback_classify(
@@ -355,9 +365,12 @@ class EdgeAI_RoboticsBridge:
                         for z in zone_summary.keys()
                     }
                     src = str(res.get("source", f"modal:{self.strategy_model_id}"))
+                    backup_call = res.get("backup_call") if isinstance(res.get("backup_call"), dict) else None
                     with self._lock:
                         self._cached_zone_weights = weights
                         self._cached_strategy_source = src
+                        if backup_call and backup_call.get("needed"):
+                            self._cached_backup_call = dict(backup_call)
                     print(f"[EdgeAI_RoboticsBridge MODAL Gemma-2] Updated zone weights ({src}): {weights}")
                     return weights, src
             except Exception as exc:
@@ -411,3 +424,50 @@ class EdgeAI_RoboticsBridge:
                 return dict(self._cached_zone_weights), self._cached_strategy_source
 
         return self._local_fallback_zone_weights(global_fleet_summary)
+
+    def request_backup_dispatch(
+        self,
+        zone_summary: Dict[str, Dict[str, int]],
+        struggling_robot_id: str,
+        target_zone: str,
+        local_backlog: int,
+        available_backup_count: int,
+    ) -> Dict[str, Any]:
+        """
+        Called immediately when a Spot is struggling / overwhelmed by a litter surge
+        (e.g., gang dumping trash). Kicks off an immediate async Modal Gemma-2
+        re-plan with the struggling-robot context and returns a non-blocking
+        backup dispatch decision (using Gemma-2's cached directive if fresh, or
+        deterministic reinforcement sizing immediately so backup launches at 60 FPS).
+        """
+        if self._modal_connected and (self._strategy_future is None or self._strategy_future.done()):
+            self._strategy_future = self.submit_zone_weights(zone_summary)
+
+        with self._lock:
+            cached_bc = self._cached_backup_call
+            self._cached_backup_call = None
+            src = self._cached_strategy_source
+
+        if cached_bc and cached_bc.get("needed") and cached_bc.get("target_zone") == target_zone:
+            extra = max(1, min(available_backup_count, int(cached_bc.get("extra_robots", 2))))
+            return {
+                "needed": True,
+                "target_zone": target_zone,
+                "extra_robots": extra,
+                "reason": cached_bc.get("reason") or f"Gemma-2 reinforcing {struggling_robot_id} in {target_zone}",
+                "source": src,
+            }
+
+        # Immediate responsive reinforcement sizing (1-3 robots based on backlog & gang presence)
+        z_stats = zone_summary.get(target_zone, {})
+        gang_cnt = int(z_stats.get("gang_members", 0))
+        extra = 1 if local_backlog <= 4 and gang_cnt == 0 else (2 if local_backlog <= 7 else 3)
+        extra = max(1, min(available_backup_count, extra))
+        cause = f"{local_backlog} items" + (f" + gang({gang_cnt})" if gang_cnt > 0 else "")
+        return {
+            "needed": True,
+            "target_zone": target_zone,
+            "extra_robots": extra,
+            "reason": f"{struggling_robot_id} overwhelmed ({cause}) in {target_zone}",
+            "source": src,
+        }

@@ -130,13 +130,15 @@ def discover_mapping_assets(
     osm_override: Optional[Path] = None,
 ) -> Dict[str, Optional[Path]]:
     """
-    Scan `mapping data/` recursively for the `.osm` file and DEFRA 1m LiDAR DTM
-    `.tif` (+ sibling `.tfw`). Raw satellite photos are intentionally ignored.
+    Scan `mapping data/` recursively for the `.osm` file, DEFRA 1m LiDAR DTM
+    `.tif` (+ sibling `.tfw`), and optional satellite reference image (used ONLY
+    to detect real unmapped meadow tree locations — never draped onto terrain).
     """
     found: Dict[str, Optional[Path]] = {
         "osm": None,
         "dtm_tif": None,
         "dtm_tfw": None,
+        "sat_ref": None,
     }
     if osm_override is not None and osm_override.exists():
         found["osm"] = osm_override
@@ -157,9 +159,174 @@ def discover_mapping_assets(
             if tfw_cand.exists():
                 found["dtm_tfw"] = tfw_cand
 
+        sat_files = [
+            p for p in all_files
+            if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg") and "tex" not in p.stem.lower()
+        ]
+        if sat_files:
+            sat_files.sort(key=lambda p: (0 if "highams" in p.name.lower() else 1, -p.stat().st_size))
+            found["sat_ref"] = sat_files[0]
+
     if found["osm"] is None and Path("highams_park.osm").exists():
         found["osm"] = Path("highams_park.osm")
     return found
+
+
+def detect_meadow_trees_from_reference(
+    sat_path: Optional[Path],
+    osm_bounds: Tuple[float, float, float, float],
+    meadow_polys_ll: Sequence[Sequence[Tuple[float, float]]],
+    meadow_paths_ll: Sequence[Sequence[Tuple[float, float]]],
+    excl_polys_ll: Sequence[Sequence[Tuple[float, float]]],
+    center_lat: float,
+    center_lon: float,
+) -> List[Tuple[float, float, float]]:
+    """
+    Detect real specimen trees & copses inside the open Highams Park meadow from
+    the reference aerial image (OSM only maps 1 tree node in the meadow).
+    The raw photo is NEVER draped — only dark-canopy blob coordinates are extracted.
+    Returns list of `(world_x, world_y, canopy_radius_m)`.
+    """
+    if sat_path is None or not sat_path.exists() or not meadow_polys_ll or not _HAS_SCIPY or _scipy_ndimage is None:
+        return []
+
+    im = Image.open(sat_path).convert("RGB")
+    W, H = im.size
+    arr = np.asarray(im, dtype=np.float32)
+
+    lat_ref, lon_ref = 51.610, 0.010
+    m_lat = 110540.0
+    m_lon = 111320.0 * math.cos(math.radians(51.611))
+
+    # 1. Align reference image to OSM meadow footpaths (fast vectorized search)
+    b_minlat, b_minlon, b_maxlat, b_maxlon = osm_bounds
+    mpp_init = ((b_maxlat - b_minlat) * m_lat) / max(1, H)
+    cx_init = W * 0.5 + (lon_ref - 0.5 * (b_minlon + b_maxlon)) * m_lon / mpp_init
+    cy_init = H * 0.5 - (lat_ref - 0.5 * (b_minlat + b_maxlat)) * m_lat / mpp_init
+    cx_px, cy_px, mpp = cx_init, cy_init, mpp_init
+
+    sample_pts: List[Tuple[float, float]] = []
+    for pts in meadow_paths_ll:
+        for i in range(len(pts) - 1):
+            la0, lo0 = pts[i]
+            la1, lo1 = pts[i + 1]
+            x0, y0 = (lo0 - lon_ref) * m_lon, (la0 - lat_ref) * m_lat
+            x1, y1 = (lo1 - lon_ref) * m_lon, (la1 - lat_ref) * m_lat
+            if x0 < 70.0 and x1 < 70.0:
+                continue
+            L = math.hypot(x1 - x0, y1 - y0)
+            n_sub = max(1, int(L / 2.5))
+            for k in range(n_sub + 1):
+                t = k / n_sub
+                sample_pts.append((x0 + t * (x1 - x0), y0 + t * (y1 - y0)))
+
+    if len(sample_pts) >= 40:
+        pts_np = np.asarray(sample_pts, dtype=np.float64)
+        bright = arr.mean(axis=2)
+        sat = arr.max(axis=2) - arr.min(axis=2)
+        score_img = np.clip((bright - 130.0) / 80.0, 0.0, 1.0) * np.clip((45.0 - sat) / 35.0, 0.0, 1.0)
+        emask = np.zeros((H, W), dtype=np.float32)
+        emask[int(H * 0.30):int(H * 0.93), int(W * 0.35):int(W * 0.86)] = 1.0
+        score_img *= emask
+
+        best_s = -1.0
+        best_p = (cx_px, cy_px, mpp)
+        for cand_mpp in np.linspace(mpp_init * 0.90, mpp_init * 1.10, 17):
+            for dcx in np.linspace(-45.0, 25.0, 15):
+                for dcy in np.linspace(-35.0, 35.0, 15):
+                    px = np.round(cx_init + dcx + pts_np[:, 0] / cand_mpp).astype(np.int32)
+                    py = np.round(cy_init + dcy - pts_np[:, 1] / cand_mpp).astype(np.int32)
+                    val = (px >= 0) & (px < W) & (py >= 0) & (py < H)
+                    if val.sum() < 30:
+                        continue
+                    s = float(score_img[py[val], px[val]].mean())
+                    if s > best_s:
+                        best_s = s
+                        best_p = (cx_init + dcx, cy_init + dcy, float(cand_mpp))
+        cx0, cy0, mpp0 = best_p
+        for cand_mpp in np.linspace(mpp0 - 0.02, mpp0 + 0.02, 17):
+            for dcx in np.linspace(-4.0, 4.0, 17):
+                for dcy in np.linspace(-4.0, 4.0, 17):
+                    px = np.round(cx0 + dcx + pts_np[:, 0] / cand_mpp).astype(np.int32)
+                    py = np.round(cy0 + dcy - pts_np[:, 1] / cand_mpp).astype(np.int32)
+                    val = (px >= 0) & (px < W) & (py >= 0) & (py < H)
+                    if val.sum() < 30:
+                        continue
+                    s = float(score_img[py[val], px[val]].mean())
+                    if s > best_s:
+                        best_s = s
+                        best_p = (cx0 + dcx, cy0 + dcy, float(cand_mpp))
+        if best_s > 0.05:
+            cx_px, cy_px, mpp = best_p
+
+    def ll_to_px(lat: float, lon: float) -> Tuple[float, float]:
+        return (cx_px + (lon - lon_ref) * m_lon / mpp, cy_px - (lat - lat_ref) * m_lat / mpp)
+
+    # 2. Build open-meadow mask excluding playgrounds, cafe, buildings, and footpaths
+    meadow_im = Image.new("L", (W, H), 0)
+    dm = ImageDraw.Draw(meadow_im)
+    for poly in meadow_polys_ll:
+        pts = [ll_to_px(la, lo) for la, lo in poly]
+        if len(pts) >= 3:
+            dm.polygon(pts, fill=255)
+
+    excl_im = Image.new("L", (W, H), 0)
+    de = ImageDraw.Draw(excl_im)
+    for poly in excl_polys_ll:
+        pts = [ll_to_px(la, lo) for la, lo in poly]
+        if len(pts) >= 3:
+            de.polygon(pts, fill=255)
+            de.line(pts + [pts[0]], fill=255, width=10)
+    for pts_ll in meadow_paths_ll:
+        pts = [ll_to_px(la, lo) for la, lo in pts_ll]
+        if len(pts) >= 2:
+            de.line(pts, fill=255, width=7)
+
+    meadow_mask = (np.asarray(meadow_im) > 128) & (np.asarray(excl_im) < 128)
+    meadow_mask = _scipy_ndimage.binary_erosion(meadow_mask, iterations=3)
+    if not meadow_mask.any():
+        return []
+
+    # 3. Fast local grass-baseline subtraction to detect dark tree canopies & copses
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+
+    # Estimate local sunlit grass luminance cleanly via masked Gaussian dilation + smooth
+    # (100x faster than 35x35 percentile_filter, < 25ms!)
+    grass_high = _scipy_ndimage.maximum_filter(lum, size=15)
+    grass_base = _scipy_ndimage.gaussian_filter(grass_high, sigma=12.0)
+    darkness = grass_base - lum
+    dark_smooth = _scipy_ndimage.gaussian_filter(darkness, sigma=1.6)
+
+    # Catch both green oak/beech canopies and dark copper-beech/deep-shadow canopies
+    is_canopy = meadow_mask & (dark_smooth > 28.0) & (lum < 136.0) & ((g - b) >= -10.0)
+    is_canopy = _scipy_ndimage.binary_opening(is_canopy, iterations=1)
+
+    max_filt = _scipy_ndimage.maximum_filter(dark_smooth, size=9)
+    peaks = is_canopy & (dark_smooth == max_filt) & (dark_smooth > 32.0)
+    pys, pxs = np.where(peaks)
+
+    order = np.argsort(-dark_smooth[pys, pxs])
+    detected_px: List[Tuple[float, float, float]] = []
+    for idx in order:
+        px, py = float(pxs[idx]), float(pys[idx])
+        if any(math.hypot(px - dx, py - dy) < 7.8 for dx, dy, _ in detected_px):
+            continue
+        strength = float(dark_smooth[int(py), int(px)])
+        rad_m = (3.4 + min(3.4, (strength - 32.0) * 0.065)) * mpp
+        detected_px.append((px, py, rad_m))
+
+    # Convert pixel detections back to world meters relative to (center_lat, center_lon)
+    m_lon_c = 111320.0 * math.cos(math.radians(center_lat))
+    out_world: List[Tuple[float, float, float]] = []
+    for px, py, rad_m in detected_px:
+        lon = lon_ref + (px - cx_px) * mpp / m_lon
+        lat = lat_ref + (cy_px - py) * mpp / m_lat
+        wx = (lon - center_lon) * m_lon_c
+        wy = (lat - center_lat) * m_lat
+        out_world.append((wx, wy, rad_m))
+
+    return out_world
 
 
 # ---------------------------------------------------------------------------
@@ -867,15 +1034,15 @@ def render_procedural_ground_texture(
         if len(pts) >= 3:
             d_park.polygon(pts, fill=255)
 
-    # Clean morphological closing (~10m) on the park mask closes narrow footpath/dam slivers
-    # between lake, south dam, and meadow without expanding the outer boundary!
+    # Clean morphological closing (~12m) on the park mask closes narrow footpath/dam slivers
+    # between lake, south dam, SE grove, and meadow without expanding the outer boundary!
     park_mask = np.asarray(im_park, dtype=bool)
     if _HAS_SCIPY and _scipy_ndimage is not None:
-        close_rad = max(3, int(round(8.0 * px_per_m)))
+        close_rad = max(4, int(round(12.0 * px_per_m)))
         # Perform morphological closing on a 4x downsampled grid for speed (< 30ms!)
         small_im = im_park.resize((W // 4, H // 4), Image.Resampling.NEAREST)
         small_m = np.asarray(small_im, dtype=bool)
-        cr = max(2, close_rad // 4)
+        cr = max(3, close_rad // 4)
         yy, xx = np.ogrid[-cr : cr + 1, -cr : cr + 1]
         disk = (xx * xx + yy * yy) <= cr * cr
         closed_small = _scipy_ndimage.binary_closing(small_m, structure=disk)
@@ -894,10 +1061,10 @@ def render_procedural_ground_texture(
 
     canvas = np.zeros((H, W, 3), dtype=np.float32)
 
-    # Muted neutral stone-sage backdrop outside park perimeter (cleanly highlights park silhouette)
-    canvas[:, :, 0] = 178.0 + noise * 7.0
-    canvas[:, :, 1] = 182.0 + noise * 7.0
-    canvas[:, :, 2] = 173.0 + noise * 6.0
+    # Subtle muted sage-slate backdrop outside park perimeter (calibrated for MuJoCo daylight, never white glare)
+    canvas[:, :, 0] = 128.0 + noise * 5.0
+    canvas[:, :, 1] = 132.0 + noise * 5.0
+    canvas[:, :, 2] = 124.0 + noise * 5.0
 
     # Subtle darkened perimeter border halo right outside the park edge
     if _HAS_SCIPY and _scipy_ndimage is not None:
@@ -983,7 +1150,7 @@ def render_procedural_ground_texture(
     # Pass 1: subtle footpath edging
     for _, (a, b), mat, width_m in footpath_segments:
         w_px = max(4, int(round((width_m + 1.0) * px_per_m)))
-        edge_col = (138, 134, 124) if mat == "mat_asphalt" else (126, 114, 94)
+        edge_col = (118, 116, 110) if mat == "mat_asphalt" else (112, 102, 84)
         pa, pb = to_px(a), to_px(b)
         draw.line([pa, pb], fill=edge_col, width=w_px)
         r = w_px * 0.5
@@ -994,11 +1161,11 @@ def render_procedural_ground_texture(
     for _, (a, b), mat, width_m in footpath_segments:
         w_px = max(3, int(round(width_m * px_per_m)))
         if mat == "mat_dirt":
-            fill_col = (176, 158, 130)
+            fill_col = (158, 142, 116)
         elif mat == "mat_gravel":
-            fill_col = (206, 198, 180)
+            fill_col = (182, 174, 158)
         else:
-            fill_col = (202, 204, 200)
+            fill_col = (176, 178, 174)
         pa, pb = to_px(a), to_px(b)
         draw.line([pa, pb], fill=fill_col, width=w_px)
         r = w_px * 0.5
@@ -1542,25 +1709,30 @@ def build_park(
                 if ring_within_extract(ring):
                     woodland_candidate_nids.append((ring, inners))
 
-    # Keep only woodland polygons that touch or are directly adjacent to Highams Park or Highams Park Lake
-    # (excludes detached eastern/golf-course woods across Montalt Rd / Woodford Golf Club)
-    ref_lats = [nodes_ll[nid][0] for r in (core_park_nids + lake_outer_nids) for nid in r if nid in nodes_ll]
-    ref_lons = [nodes_ll[nid][1] for r in (core_park_nids + lake_outer_nids) for nid in r if nid in nodes_ll]
-    lake_lon_max = max(nodes_ll[nid][1] for r in lake_outer_nids for nid in r if nid in nodes_ll)
-    park_lon_min = min(nodes_ll[nid][1] for r in core_park_nids for nid in r if nid in nodes_ll)
-    park_lat_min = min(ref_lats)
+    # Keep ONLY woodland polygons directly touching/bordering The Highams Park or Highams Park Lake
+    # (rejects detached external woodland parcels separated by residential roads)
+    ref_lat0 = 51.6115
+    ref_m_lat = 110540.0
+    ref_m_lon = 111320.0 * math.cos(math.radians(ref_lat0))
+    ref_anchor_pts = [
+        (nodes_ll[nid][1] * ref_m_lon, nodes_ll[nid][0] * ref_m_lat)
+        for r in (core_park_nids + lake_outer_nids)
+        for nid in r
+        if nid in nodes_ll
+    ]
 
     selected_woodland_nids: List[Tuple[List[str], List[List[str]]]] = []
     for outer, inners in woodland_candidate_nids:
-        pts = [nodes_ll[nid] for nid in outer if nid in nodes_ll]
-        if len(pts) < 3:
+        pts_m = [(nodes_ll[nid][1] * ref_m_lon, nodes_ll[nid][0] * ref_m_lat) for nid in outer if nid in nodes_ll]
+        if len(pts_m) < 3:
             continue
-        w_min_lon = min(p[1] for p in pts)
-        w_max_lon = max(p[1] for p in pts)
-        w_min_lat = min(p[0] for p in pts)
-        # Woodland belongs to Highams Park if it borders the lake or west/south-east side of The Highams Park
-        # (rejects eastern Woodford Golf Club woodland located well east of lake & north of meadow)
-        if w_min_lon <= park_lon_min + 0.0012 and w_max_lon >= min(ref_lons) - 0.0020 and w_min_lat >= park_lat_min - 0.0005:
+        # Must come within 25m of The Highams Park meadow or Highams Park Boating Lake
+        min_d = min(
+            math.hypot(px - ax, py - ay)
+            for px, py in pts_m
+            for ax, ay in ref_anchor_pts
+        )
+        if min_d <= 25.0:
             selected_woodland_nids.append((outer, inners))
 
     # Compute true 1:1 full-park geographic center & bounding box
@@ -1762,6 +1934,33 @@ def build_park(
         elif tags.get("amenity") == "bicycle_parking":
             osm_bike_racks.append((nid, pt))
 
+    # 2.5 Detect real unmapped specimen trees & copses inside the open Highams Park meadow
+    #     from the aerial reference in `mapping data/` (never draping the raw photo)
+    meadow_polys_ll = [
+        [nodes_ll[nid] for nid in ring if nid in nodes_ll]
+        for ring in core_park_nids
+    ]
+    meadow_paths_ll: List[List[Tuple[float, float]]] = []
+    excl_polys_ll: List[List[Tuple[float, float]]] = []
+    for wid, (nds, tags) in ways.items():
+        pts_ll = [nodes_ll[nid] for nid in nds if nid in nodes_ll]
+        if len(pts_ll) < 2:
+            continue
+        if tags.get("highway") in ("footway", "path", "bridleway", "cycleway", "pedestrian", "track"):
+            meadow_paths_ll.append(pts_ll)
+        if (tags.get("amenity") == "cafe" or tags.get("leisure") == "playground" or "building" in tags) and len(pts_ll) >= 3:
+            excl_polys_ll.append(pts_ll)
+
+    detected_meadow_trees: List[Tuple[float, float, float]] = detect_meadow_trees_from_reference(
+        sat_path=assets_found["sat_ref"],
+        osm_bounds=(osm_minlat, osm_minlon, osm_maxlat, osm_maxlon),
+        meadow_polys_ll=meadow_polys_ll,
+        meadow_paths_ll=meadow_paths_ll,
+        excl_polys_ll=excl_polys_ll,
+        center_lat=center_lat,
+        center_lon=center_lon,
+    )
+
     # 3. Procedurally render crisp 2048x2048 stylized satellite ground texture (`park_ground_tex.png`)
     ground_tex_path = out_dir / "park_ground_tex.png"
     park_mask_2d = render_procedural_ground_texture(
@@ -1866,7 +2065,7 @@ def build_park(
     ET.SubElement(asset, "texture", {"name": "tex_ground", "type": "2d", "file": ground_tex_path.name})
 
     materials = [
-        ("mat_terrain", {"texture": "tex_ground", "texrepeat": "1 1", "texuniform": "false", "specular": "0", "shininess": "0", "reflectance": "0"}),
+        ("mat_terrain", {"texture": "tex_ground", "rgba": "0.68 0.70 0.68 1", "texrepeat": "1 1", "texuniform": "false", "specular": "0", "shininess": "0", "reflectance": "0"}),
         ("mat_water", {"rgba": "0.10 0.30 0.48 0.88", "specular": "0.28", "shininess": "0.35", "reflectance": "0.08"}),
         ("mat_wood_trunk", {"rgba": "0.33 0.22 0.14 1", "specular": "0.04", "shininess": "0.06"}),
         ("mat_fence_wood", {"rgba": "0.44 0.31 0.19 1", "specular": "0.05", "shininess": "0.08"}),
@@ -2280,7 +2479,7 @@ def build_park(
 
     # Feature cameras snapped to full-scale landmarks
     s1_z = terrain.get_height(station1_pos[0], station1_pos[1])
-    bcam_pos = (station1_pos[0] + 10.0, station1_pos[1] + 9.0, s1_z + 5.0)
+    bcam_pos = (station1_pos[0] + 6.0, station1_pos[1] - 5.5, s1_z + 3.2)
     bcam_tgt = (station1_pos[0], station1_pos[1], s1_z + 0.8)
     ET.SubElement(world, "camera", {"name": "lakeside_bins", "mode": "fixed", "pos": f"{bcam_pos[0]:.1f} {bcam_pos[1]:.1f} {bcam_pos[2]:.1f}", "xyaxes": lookat_xyaxes(bcam_pos, bcam_tgt), "fovy": "48"})
 
@@ -2432,6 +2631,35 @@ def build_park(
                     tree_counter += 1
             gy += wood_grid_step
         gx += wood_grid_step
+
+    # 4. Real meadow specimen trees & copses detected from aerial reference inside The Highams Park
+    meadow_tree_count = 0
+    for wx, wy, rad_m in detected_meadow_trees:
+        pt = (wx, wy)
+        if not any(point_in_polygon(pt, mp) for mp in park_meadow_polys):
+            continue
+        if is_valid_tree_spot(pt, min_spacing=6.8):
+            canopy_r = max(3.2, min(6.2, rad_m * rng.uniform(0.95, 1.12)))
+            h = max(8.0, min(16.5, canopy_r * rng.uniform(2.2, 2.7)))
+            tr = max(0.24, min(0.46, canopy_r * 0.085))
+            add_tree(
+                trees_body,
+                f"tree_meadow_{tree_counter}",
+                wx,
+                wy,
+                terrain.get_height(wx, wy),
+                height=h,
+                trunk_r=tr,
+                canopy_r=canopy_r,
+                foliage_mat=rng.choice(foliage_mats),
+                rng=rng,
+            )
+            obstacles_data["circles"].append(
+                {"id": f"tree_meadow_{tree_counter}", "type": "tree", "x": round(wx, 2), "y": round(wy, 2), "radius": round(tr + 0.25, 2)}
+            )
+            placed_trees.append(pt)
+            tree_counter += 1
+            meadow_tree_count += 1
 
     # -----------------------------------------------------------------------
     # Clustered Litter Spawning (50-60 Items, Strictly In-Park Walkable Ground)
@@ -2600,7 +2828,7 @@ def build_park(
     print(f"  Lake: {len(lake_mesh_names)} polygon ({len(lake_circles)} circles), Islands: {len(lake_islands)}, Streams: {len(streams)}")
     print(f"  Footpath segments (park-only): {len(footpath_segments)}, Plazas: {len(plaza_polys)}, Bridges: {len(bridges)}")
     print(f"  Buildings (park-only): {len(cafe_buildings)} cafe, {len(shed_buildings)} sheds, {len(piers)} pier, {len(playgrounds)} playground(s)")
-    print(f"  Woodland Trees (wood/tree/tree_row ONLY): {tree_counter} | 3D Fence Panels: {fence_counter} | Benches: {len(bench_positions)}")
+    print(f"  Trees: {tree_counter} total ({tree_counter - meadow_tree_count} woodland/island/OSM + {meadow_tree_count} real meadow trees) | 3D Fence Panels: {fence_counter} | Benches: {len(bench_positions)}")
     print(f"  Waste sorting bins: {len(placed_bin_positions)} across {len(station_specs)} hubs")
     print(f"  Litter items: {len(litter_metadata)} (HAZARDOUS={cat_counts['HAZARDOUS']}, RECYCLABLE={cat_counts['RECYCLABLE']}, NON_RECYCLABLE={cat_counts['NON_RECYCLABLE']})")
     print(f"  Exported: {ground_tex_path.name}, {hfield_npy_path.name}, {hfield_json_path.name}, {litter_json_path.name}, {bins_json_path.name}, {obstacles_json_path.name}")

@@ -36,6 +36,10 @@ from spot_config import (
     ASTAR_GRID_RES_M,
     BASKET_CENTER_LOCAL,
     BASKET_HALF_EXTENTS,
+    CAFE_REST_CENTER_XY,
+    CAFE_REST_FACING_YAW_DEG,
+    CAFE_REST_SLOT_SPACING_M,
+    DYNAMIC_LITTER_POOL_SIZE,
     INTER_ROBOT_RADIUS_M,
     LAKE_BUFFER_M,
     NUM_ROBOTS,
@@ -983,6 +987,162 @@ def attach_spot_storage_basket(torso_body: mujoco.MjsBody) -> None:
     front_cam.mode = mujoco.mjtCamLight.mjCAMLIGHT_FIXED
 
 
+def attach_cafe_rest_bay(
+    park_spec: mujoco.MjSpec,
+    num_robots: int,
+) -> List[Tuple[float, float, float]]:
+    """
+    Creates the Spot Rest & Charging Bay directly behind Humphry's Cafe on
+    verified obstacle-free, reachable ground, snapped to 3D terrain elevation,
+    plus a dedicated `cafe_rest_bay` MuJoCo camera.
+    Returns `(x, y, yaw_deg)` docking slots for each Spot robot.
+    """
+    cx, cy = CAFE_REST_CENTER_XY
+    slots: List[Tuple[float, float, float]] = []
+    half_span = 0.5 * (max(1, num_robots) - 1) * CAFE_REST_SLOT_SPACING_M
+
+    bay_body = park_spec.worldbody.add_body()
+    bay_body.name = "cafe_spot_rest_bay"
+    bay_body.pos = [0.0, 0.0, 0.0]
+
+    for idx in range(num_robots):
+        sx = cx - half_span + idx * CAFE_REST_SLOT_SPACING_M
+        sy = cy
+        sz = get_terrain_height(sx, sy)
+        slots.append((sx, sy, CAFE_REST_FACING_YAW_DEG))
+
+        # Individual dark charging mat + glowing cyan charging strips + rear bollard
+        pad = bay_body.add_geom()
+        pad.name = f"cafe_rest_pad_{idx}"
+        pad.type = mujoco.mjtGeom.mjGEOM_BOX
+        pad.pos = [sx, sy, sz + 0.015]
+        pad.size = [0.75, 0.95, 0.015]
+        pad.rgba = [0.16, 0.18, 0.22, 1.0]
+        pad.contype = 0
+        pad.conaffinity = 0
+        pad.group = 2
+
+        strip = bay_body.add_geom()
+        strip.name = f"cafe_rest_strip_{idx}"
+        strip.type = mujoco.mjtGeom.mjGEOM_BOX
+        strip.pos = [sx, sy - 0.78, sz + 0.032]
+        strip.size = [0.58, 0.07, 0.008]
+        strip.rgba = [0.08, 0.85, 0.95, 1.0]
+        strip.contype = 0
+        strip.conaffinity = 0
+        strip.group = 2
+
+        bollard = bay_body.add_geom()
+        bollard.name = f"cafe_rest_bollard_{idx}"
+        bollard.type = mujoco.mjtGeom.mjGEOM_CYLINDER
+        bollard.pos = [sx, sy - 1.10, sz + 0.28]
+        bollard.size = [0.07, 0.28, 0.0]
+        bollard.rgba = [0.92, 0.72, 0.16, 1.0]
+        bollard.contype = 0
+        bollard.conaffinity = 0
+        bollard.group = 2
+
+    # Dedicated camera behind Humphry's Cafe framing the Spot Rest & Charging Bay
+    cz = get_terrain_height(cx, cy)
+    cam = park_spec.worldbody.add_camera()
+    cam.name = "cafe_rest_bay"
+    cam.pos = [cx - 10.5, cy - 11.0, cz + 6.5]
+    # Look toward (cx, cy + 2.0, cz + 0.5)
+    look_dir = np.array([10.5, 13.0, -6.0], dtype=np.float64)
+    look_dir /= np.linalg.norm(look_dir)
+    z_axis = -look_dir
+    world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    x_axis = np.cross(world_up, z_axis)
+    x_axis /= max(1e-6, float(np.linalg.norm(x_axis)))
+    y_axis = np.cross(z_axis, x_axis)
+    rot_m = np.array(
+        [
+            x_axis[0], y_axis[0], z_axis[0],
+            x_axis[1], y_axis[1], z_axis[1],
+            x_axis[2], y_axis[2], z_axis[2],
+        ],
+        dtype=np.float64,
+    )
+    q_cam = np.zeros(4, dtype=np.float64)
+    mujoco.mju_mat2Quat(q_cam, rot_m)
+    cam.quat = q_cam.tolist()
+    cam.fovy = 52.0
+    return slots
+
+
+def attach_dynamic_litter_pool(
+    park_spec: mujoco.MjSpec,
+    items_list: List[dict],
+    pool_size: int = DYNAMIC_LITTER_POOL_SIZE,
+) -> int:
+    """
+    Pre-spawns `pool_size` hidden mocap litter bodies reusing the existing GSO
+    photorealistic meshes & materials already registered in `park.xml`.
+    Pedestrians pull items from this pool (`state == "POOL_HIDDEN"`) when
+    dropping fresh litter onto the 3D terrain!
+    """
+    # Discover unique (mesh_stem, category) pairs present in park_litter.json
+    templates: List[Tuple[str, str]] = []
+    seen = set()
+    for it in items_list:
+        key = (it["mesh"], it["category"])
+        if key not in seen:
+            seen.add(key)
+            templates.append(key)
+    if not templates:
+        return 0
+
+    # Weight common park litter slightly higher (wrappers, cups, bottles, cans)
+    weighted_pool: List[Tuple[str, str]] = []
+    for stem, cat in templates:
+        reps = 2 if any(k in stem for k in ("wrapper", "cup", "bottle", "can")) else 1
+        weighted_pool.extend([(stem, cat)] * reps)
+
+    base_idx = len(items_list)
+    added = 0
+    for i in range(pool_size):
+        stem, cat = weighted_pool[i % len(weighted_pool)]
+        item_id = f"litter_dyn_{i:02d}"
+        body_name = f"dyn_litter_{i:02d}_{stem}"
+
+        body = park_spec.worldbody.add_body()
+        body.name = body_name
+        body.mocap = True
+        body.pos = [0.0, 0.0, -50.0]
+
+        g = body.add_geom()
+        g.name = f"geom_{body_name}"
+        g.type = mujoco.mjtGeom.mjGEOM_MESH
+        g.meshname = f"mesh_litter_{stem}"
+        g.material = f"mat_litter_{stem}"
+        g.contype = 0
+        g.conaffinity = 0
+
+        items_list.append({
+            "id": item_id,
+            "mocap_name": body_name,
+            "mesh": stem,
+            "variant": cat,
+            "category": cat,
+            "sub_type": _MESH_LABEL_MAP.get(stem, stem.replace("_", " ").title()),
+            "x": 0.0,
+            "y": 0.0,
+            "z": -50.0,
+            "home_x": 0.0,
+            "home_y": 0.0,
+            "home_z": -50.0,
+            "state": "POOL_HIDDEN",
+            "is_dynamic_pool": True,
+            "is_collectible": True,
+            "inspected_closeup": False,
+            "mocap_id": -1,
+            "body_id": -1,
+        })
+        added += 1
+
+    return added
+
+
 def build_mujoco_fleet_scene(
     num_robots: int = NUM_ROBOTS,
     park_xml: Path = PARK_XML_PATH,
@@ -998,8 +1158,12 @@ def build_mujoco_fleet_scene(
     """
     Dynamically compiles the full-scale 3D-terrain Highams Park scene with
     `num_robots` prefixed copies of Boston Dynamics Spot (`spot_arm.xml`) +
-    attached back storage baskets via `mujoco.MjSpec`, snapped to `get_terrain_height(x, y)`.
+    attached back storage baskets, the Spot Rest Bay behind Humphry's Cafe,
+    roaming park visitors (families, couples, loners, gangs), and a dynamic
+    GSO litter drop pool via `mujoco.MjSpec`, snapped to `get_terrain_height(x, y)`.
     """
+    from pedestrians import attach_pedestrian_crowd_to_spec
+
     obstacle_map, bins_list, items_list = load_park_metadata()
     spawn_specs = obstacle_map.sample_robot_spawns(num_robots)
 
@@ -1009,6 +1173,11 @@ def build_mujoco_fleet_scene(
     park_spec.option.impratio = 100.0
     park_spec.visual.map.znear = 0.00025
     park_spec.visual.map.zfar = 12.0
+
+    # Attach Spot Rest & Charging Bay behind Humphry's Cafe + dynamic litter pool + park crowd
+    obstacle_map.cafe_rest_slots = attach_cafe_rest_bay(park_spec, num_robots)
+    attach_dynamic_litter_pool(park_spec, items_list, pool_size=DYNAMIC_LITTER_POOL_SIZE)
+    obstacle_map.pedestrian_specs = attach_pedestrian_crowd_to_spec(park_spec, obstacle_map)
 
     spot_xml_resolved = str(spot_arm_xml.resolve())
 

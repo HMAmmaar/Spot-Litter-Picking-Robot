@@ -33,6 +33,21 @@ LIVE_CAMERA_PER_PUBLISH: int = 1  # 1 camera per 15Hz publish (~3 FPS live POV p
 LAKE_BUFFER_M: float = 1.50
 ROBOT_RADIUS_M: float = 0.55
 INTER_ROBOT_RADIUS_M: float = 0.95
+PEDESTRIAN_AVOID_RADIUS_M: float = 1.05
+
+# Spot Rest & Charging Bay directly behind Humphry's Cafe (verified obstacle-free & reachable)
+CAFE_REST_CENTER_XY: Tuple[float, float] = (5.8, -375.2)
+CAFE_REST_SLOT_SPACING_M: float = 2.20
+CAFE_REST_FACING_YAW_DEG: float = 90.0  # Facing north toward cafe & park meadow
+CAFE_REST_MIN_S: float = 14.0
+CAFE_REST_MAX_S: float = 26.0
+PATROL_SWEEP_TIMEOUT_S: float = 28.0
+
+# Dynamic Pedestrian Crowd & Litter Spawning
+DYNAMIC_LITTER_POOL_SIZE: int = 32
+STRUGGLE_ZONE_BACKLOG: int = 4
+STRUGGLE_LOCAL_RADIUS_M: float = 48.0
+BACKUP_CALL_COOLDOWN_S: float = 12.0
 
 # Visual Storage Basket attached behind Spot's arm mount (local `body` frame)
 # Torso spans x in [-0.43, +0.44], y in [-0.12, +0.12], top z = +0.094
@@ -114,13 +129,15 @@ PREFERRED_SPAWN_ANCHORS: Tuple[Tuple[float, float, float], ...] = (
 
 
 def get_park_zone(x: float, y: float) -> str:
-    """Maps any (x, y) world coordinate in the 90m x 90m Highams Park to one of 5 semantic zones."""
-    if math.hypot(x, y) <= 16.0:
+    """Maps any (x, y) world coordinate in Highams Park to one of 5 semantic zones."""
+    dx = x - 80.0
+    dy = y + 160.0
+    if math.hypot(dx, dy) <= 75.0:
         return "ZONE_CENTER"
-    if x < 0.0 and y >= 0.0:
+    if dx < 0.0 and dy >= 0.0:
         return "ZONE_NW"
-    if x >= 0.0 and y >= 0.0:
+    if dx >= 0.0 and dy >= 0.0:
         return "ZONE_NE"
-    if x < 0.0 and y < 0.0:
+    if dx < 0.0 and dy < 0.0:
         return "ZONE_SW"
     return "ZONE_SE"

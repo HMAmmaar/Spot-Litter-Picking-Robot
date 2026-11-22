@@ -40,15 +40,19 @@ except ImportError:
 
 from edge_ai import EdgeAI_RoboticsBridge
 from environment import ParkObstacleMap
+from pedestrians import ParkPedestrianCrowd
 from robot import SpotAutonomousLitterController
 from spot_config import (
     BACKPACK_CAPACITY,
+    BACKUP_CALL_COOLDOWN_S,
     LIVE_CAMERA_ENABLED,
     LIVE_CAMERA_HEIGHT,
     LIVE_CAMERA_JPEG_QUALITY,
     LIVE_CAMERA_PER_PUBLISH,
     LIVE_CAMERA_WIDTH,
     LLM_STRATEGY_INTERVAL_S,
+    STRUGGLE_LOCAL_RADIUS_M,
+    STRUGGLE_ZONE_BACKLOG,
     TELEMETRY_PUBLISH_INTERVAL_S,
     ZMQ_TELEMETRY_BIND_ADDRESS,
     ZONE_NAMES,
@@ -101,13 +105,55 @@ class FleetOrchestrator:
         self._mission_complete_logged = False
 
         self.zone_weights: Dict[str, float] = {z: 1.0 for z in ZONE_NAMES}
+        self._backup_cooldown_s: float = 0.0
+        self.latest_backup_alert: Optional[dict] = None
+        self.total_backup_calls: int = 0
+        self._patrol_rr_idx: int = 0
+
+        # Derive lake X centerline dynamically so cross-lake penalty works at any park scale
+        lake_xs = [p[0] for poly in obstacle_map.lake_polygons for p in poly]
+        self._lake_center_x: float = (
+            0.5 * (min(lake_xs) + max(lake_xs)) if lake_xs else -25.0
+        )
+
+        # Roaming park visitor crowd (families, couples, loners, gangs who drop litter)
+        ped_specs = getattr(obstacle_map, "pedestrian_specs", None) or []
+        self.pedestrians: Optional[ParkPedestrianCrowd] = (
+            ParkPedestrianCrowd(
+                model=model,
+                data=data,
+                obstacle_map=obstacle_map,
+                items_list=items_list,
+                pedestrian_specs=ped_specs,
+            )
+            if ped_specs
+            else None
+        )
+
+        # Park patrol checkpoints for rested Spots leaving Humphry's Cafe to inspect the park
+        self._patrol_waypoints: List[Tuple[float, float]] = [
+            (25.0, -320.0),    # Cafe plaza & south meadow
+            (-42.0, -285.0),   # Lakeside bins & south-west shoreline
+            (55.0, -215.0),    # Playground & central lawn
+            (135.0, -135.0),   # Central-east rolling meadow
+            (195.0, -105.0),   # East ridge footpath
+            (88.0, 28.0),      # North meadow & north bins
+        ]
 
         self.global_state: Dict[str, dict] = {
             "robots": {},
             "pedestrians": {},
             "known_trash": {},
             "active_assignments": {},
-            "zones": {z: {"pedestrians": 0, "trash_items": 0} for z in ZONE_NAMES},
+            "zones": {
+                z: {
+                    "pedestrians": 0,
+                    "gang_members": 0,
+                    "trash_items": 0,
+                    "struggling_robots": 0,
+                }
+                for z in ZONE_NAMES
+            },
         }
 
         self.zmq_context = None
@@ -197,23 +243,29 @@ class FleetOrchestrator:
             self.reset_mission()
 
     def reset_mission(self) -> None:
-        """Reset all robots to their spawn positions and all litter items back to initial park spots."""
+        """Reset all robots, park visitors, and litter items back to initial park state."""
         self.global_state["active_assignments"].clear()
         self._mission_complete_logged = False
+        self._backup_cooldown_s = 0.0
+        self.latest_backup_alert = None
+        self.total_backup_calls = 0
         for b in self.bins:
             b["collected"] = 0
         for item in self.items:
             item["x"] = item["home_x"]
             item["y"] = item["home_y"]
             item["z"] = item["home_z"]
-            item["state"] = "FREE"
+            item["state"] = "POOL_HIDDEN" if item.get("is_dynamic_pool") else "FREE"
             item["inspected_closeup"] = False
             self.data.mocap_pos[item["mocap_id"]] = [item["x"], item["y"], item["z"]]
+        if self.pedestrians is not None:
+            self.pedestrians.reset()
         for ctrl in self.controllers:
             ctrl.reset_to_spawn()
         self.data.qvel[:] = 0.0
         mujoco.mj_forward(self.model, self.data)
-        print(f"[FleetOrchestrator] Reset all {len(self.controllers)} Spots and {len(self.items)} litter items.")
+        active_cnt = sum(1 for i in self.items if i["state"] != "POOL_HIDDEN")
+        print(f"[FleetOrchestrator] Reset all {len(self.controllers)} Spots and {active_cnt} initial litter items.")
 
     def gather_sensor_reports(self) -> None:
         robots_map = {}
@@ -250,16 +302,37 @@ class FleetOrchestrator:
                     "ref": item,
                 }
 
-        zone_summary = {z: {"pedestrians": 0, "trash_items": 0} for z in ZONE_NAMES}
+        crowd_by_zone = self.pedestrians.get_zone_crowd_stats() if self.pedestrians is not None else {}
+        zone_summary = {
+            z: {
+                "pedestrians": crowd_by_zone.get(z, {}).get("pedestrians", 0),
+                "gang_members": crowd_by_zone.get(z, {}).get("gang_members", 0),
+                "trash_items": 0,
+                "struggling_robots": 0,
+            }
+            for z in ZONE_NAMES
+        }
         for t_obs in trash_map.values():
             z = t_obs["zone"]
             if z in zone_summary:
                 zone_summary[z]["trash_items"] += 1
 
+        # Flag zones where a working Spot is struggling / overwhelmed
+        for r_info in robots_map.values():
+            ctrl = r_info["controller"]
+            rz = r_info["zone"]
+            if rz not in zone_summary:
+                continue
+            is_working = ctrl.task_state in ("APPROACH_TRASH", "VISION_CLASSIFY_CLOSEUP", "PICKUP_GRASP", "DELIVER_TO_BIN")
+            if is_working and (ctrl.struggle_events > 0 or (len(ctrl.backpack) >= 3 and zone_summary[rz]["trash_items"] >= STRUGGLE_ZONE_BACKLOG)):
+                zone_summary[rz]["struggling_robots"] += 1
+
         self.global_state["robots"] = robots_map
         self.global_state["known_trash"] = trash_map
         self.global_state["active_assignments"] = active_assignments
         self.global_state["zones"] = zone_summary
+        if self.pedestrians is not None:
+            self.global_state["pedestrians"] = self.pedestrians.get_telemetry_summary()
 
     def update_high_level_llm_strategy(self, dt: float) -> None:
         self.time_since_last_llm_strategy += dt
@@ -302,6 +375,169 @@ class FleetOrchestrator:
                 best_rows = rows
         return list(best_rows), list(range(num_cols))
 
+    def _pick_patrol_waypoint(self, ctrl: SpotAutonomousLitterController) -> Tuple[float, float]:
+        """Selects an obstacle-free patrol checkpoint, prioritizing gang/crowd activity."""
+        if self.pedestrians is not None:
+            gang_groups = [g for g in self.pedestrians.groups if g.group_type == "gang"]
+            if gang_groups:
+                target_g = gang_groups[self._patrol_rr_idx % len(gang_groups)]
+                self._patrol_rr_idx += 1
+                gx, gy = target_g.leader_x, target_g.leader_y
+                if (
+                    not self.obstacle_map.is_point_blocked(gx, gy, robot_radius=0.8, lake_buffer=2.2)
+                    and self.obstacle_map.world_to_grid(gx, gy) in self.obstacle_map.reachable
+                ):
+                    return (gx, gy)
+        wp = self._patrol_waypoints[self._patrol_rr_idx % len(self._patrol_waypoints)]
+        self._patrol_rr_idx += 1
+        return wp
+
+    def dispatch_cafe_patrol_checks(self) -> None:
+        """Sends rested Spots out from behind Humphry's Cafe to inspect the park."""
+        for ctrl in self.controllers:
+            if ctrl.needs_patrol_goal and ctrl.task_state == "RESTING_AT_CAFE":
+                goal_xy = self._pick_patrol_waypoint(ctrl)
+                ctrl.start_patrol_check(goal_xy)
+                zone = get_park_zone(goal_xy[0], goal_xy[1])
+                print(
+                    f"[{ctrl.robot_id}] Finished resting behind Humphry's Cafe -> "
+                    f"heading out on patrol check toward {zone} ({goal_xy[0]:.0f}, {goal_xy[1]:.0f})"
+                )
+
+    def check_and_dispatch_gemma_backup(self, dt: float) -> None:
+        """
+        Monitors whether any Spot is struggling / overwhelmed by a litter surge (e.g.
+        gangs dumping trash) or if trash has piled up while Spots are resting at the
+        cafe. When triggered, asks Gemma-2 to call for backup and immediately mobilizes
+        resting/returning/patrolling Spots from behind Humphry's Cafe to reinforce!
+        """
+        if self._backup_cooldown_s > 0.0:
+            self._backup_cooldown_s = max(0.0, self._backup_cooldown_s - dt)
+            return
+
+        assigned_ids = set(self.global_state["active_assignments"].keys())
+        unassigned_items = [
+            t_info
+            for tid, t_info in self.global_state["known_trash"].items()
+            if tid not in assigned_ids
+        ]
+        if not unassigned_items:
+            return
+
+        # Eligible backup robots: resting at cafe, returning to cafe, patrolling, or idle
+        backup_candidates = [
+            c for c in self.controllers if c.is_available_for_backup()
+        ]
+        if not backup_candidates:
+            return
+
+        # Prefer pulling Spots that are actually resting / heading to cafe / patrolling
+        resting_or_patrol = [
+            c for c in backup_candidates
+            if c.task_state in ("RESTING_AT_CAFE", "RETURN_TO_CAFE", "PATROL_CHECK")
+        ]
+
+        # 1. Check if any working robot is struggling or overwhelmed in its zone / neighborhood
+        struggling_robot: Optional[SpotAutonomousLitterController] = None
+        target_zone: Optional[str] = None
+        backlog_count: int = 0
+
+        for ctrl in self.controllers:
+            if ctrl.task_state not in ("APPROACH_TRASH", "VISION_CLASSIFY_CLOSEUP", "PICKUP_GRASP", "DELIVER_TO_BIN"):
+                continue
+            cz = get_park_zone(ctrl.pos_x, ctrl.pos_y)
+            nearby_items = [
+                it for it in unassigned_items
+                if math.hypot(it["x"] - ctrl.pos_x, it["y"] - ctrl.pos_y) <= STRUGGLE_LOCAL_RADIUS_M
+            ]
+            zone_items = [it for it in unassigned_items if it["zone"] == cz]
+            local_pressure = max(len(nearby_items), len(zone_items))
+
+            is_overwhelmed = (
+                (ctrl.struggle_events >= 1 and local_pressure >= 2)
+                or (len(ctrl.backpack) >= 3 and len(nearby_items) >= 3)
+                or (local_pressure >= STRUGGLE_ZONE_BACKLOG and len(resting_or_patrol) > 0)
+            )
+            if is_overwhelmed and local_pressure > backlog_count:
+                struggling_robot = ctrl
+                target_zone = cz
+                backlog_count = local_pressure
+
+        # 2. Or: if Spots are resting at the cafe and a gang/crowd creates a >=3 item pileup
+        if struggling_robot is None and resting_or_patrol:
+            zone_counts: Dict[str, List[dict]] = {}
+            for it in unassigned_items:
+                zone_counts.setdefault(it["zone"], []).append(it)
+            if zone_counts:
+                hottest_zone, hot_list = max(zone_counts.items(), key=lambda kv: len(kv[1]))
+                if len(hot_list) >= 3:
+                    target_zone = hottest_zone
+                    backlog_count = len(hot_list)
+
+        if target_zone is None:
+            return
+
+        zone_items = [it for it in unassigned_items if it["zone"] == target_zone]
+        if not zone_items:
+            zone_items = unassigned_items
+
+        requester_id = struggling_robot.robot_id if struggling_robot is not None else "park_monitor"
+        pool_for_backup = resting_or_patrol if resting_or_patrol else backup_candidates
+        decision = self.edge_ai_bridge.request_backup_dispatch(
+            zone_summary=self.global_state["zones"],
+            struggling_robot_id=requester_id,
+            target_zone=target_zone,
+            local_backlog=backlog_count,
+            available_backup_count=min(len(pool_for_backup), len(zone_items)),
+        )
+        if not decision.get("needed"):
+            return
+
+        # Boost target zone priority immediately so Hungarian favors it too
+        self.zone_weights[target_zone] = min(self.zone_weights.get(target_zone, 1.0), 0.45)
+
+        n_send = max(1, min(int(decision.get("extra_robots", 1)), len(pool_for_backup), len(zone_items)))
+        # Sort candidates so resting cafe Spots respond first, then nearest available
+        target_cx = sum(it["x"] for it in zone_items) / len(zone_items)
+        target_cy = sum(it["y"] for it in zone_items) / len(zone_items)
+        pool_for_backup.sort(
+            key=lambda c: (
+                0 if c.task_state in ("RESTING_AT_CAFE", "RETURN_TO_CAFE") else 1,
+                math.hypot(c.pos_x - target_cx, c.pos_y - target_cy),
+            )
+        )
+
+        dispatched_ids: List[str] = []
+        used_item_ids = set()
+        for backup_bot in pool_for_backup[:n_send]:
+            avail = [it for it in zone_items if it["id"] not in used_item_ids]
+            if not avail:
+                break
+            chosen = min(
+                avail,
+                key=lambda it: math.hypot(it["x"] - backup_bot.pos_x, it["y"] - backup_bot.pos_y),
+            )
+            used_item_ids.add(chosen["id"])
+            backup_bot.assign_backup_target(chosen["ref"], target_zone)
+            self.global_state["active_assignments"][chosen["id"]] = backup_bot.robot_id
+            dispatched_ids.append(backup_bot.robot_id)
+
+        if dispatched_ids:
+            self._backup_cooldown_s = BACKUP_CALL_COOLDOWN_S
+            self.total_backup_calls += 1
+            self.latest_backup_alert = {
+                "sim_time_s": round(self.sim_time_s, 1),
+                "requester": requester_id,
+                "target_zone": target_zone,
+                "dispatched_robots": dispatched_ids,
+                "reason": decision.get("reason", ""),
+                "source": decision.get("source", self.strategy_source),
+            }
+            print(
+                f"[Gemma-2 BACKUP CALL @ t={self.sim_time_s:.1f}s] "
+                f"{decision.get('reason')} -> sending {', '.join(dispatched_ids)} to {target_zone}!"
+            )
+
     def assign_targets_with_hungarian_algorithm(self) -> None:
         idle_robots: List[SpotAutonomousLitterController] = [
             r_info["controller"]
@@ -328,9 +564,9 @@ class FleetOrchestrator:
                     dist = math.hypot(item_info["x"] - robot.pos_x, item_info["y"] - robot.pos_y)
                     zone_mult = self.zone_weights.get(item_info["zone"], 1.0)
                     # Penalize cross-lake Euclidean shortcuts so Spots on the west shore
-                    # naturally clean west-shore items before crossing the southern bridge
+                    # naturally clean west-shore items before crossing around the lake
                     cross_lake_penalty = 0.0
-                    if (robot.pos_x < -25.0) != (item_info["x"] < -25.0):
+                    if (robot.pos_x < self._lake_center_x) != (item_info["x"] < self._lake_center_x):
                         cross_lake_penalty = 35.0
                     cost_matrix[r_idx, t_idx] = dist * zone_mult + cross_lake_penalty
 
@@ -344,15 +580,17 @@ class FleetOrchestrator:
                 self.global_state["active_assignments"][target_ref["id"]] = robot.robot_id
                 dispatched_robots.add(robot.robot_id)
 
-            # Any remaining idle robot that didn't get an item (fewer items than idle robots)
-            # and already carries items in its backpack should go unload at the bins!
+            # Any remaining idle robot that didn't get an item (fewer items than idle robots):
+            # unload its backpack if carrying, otherwise go rest behind Humphry's Cafe!
             for robot in idle_robots:
                 if robot.robot_id not in dispatched_robots:
-                    robot.trigger_delivery_if_carrying()
+                    if not robot.trigger_delivery_if_carrying():
+                        robot.send_to_cafe_rest()
         else:
-            # No free litter left anywhere in the park -> unload any partially filled backpacks!
+            # No free litter left anywhere in the park -> unload backpacks, then rest behind Cafe!
             for robot in idle_robots:
-                robot.trigger_delivery_if_carrying()
+                if not robot.trigger_delivery_if_carrying():
+                    robot.send_to_cafe_rest()
 
     def broadcast_telemetry_via_zmq(self) -> None:
         if self.zmq_pub_socket is None or zmq is None:
@@ -402,6 +640,7 @@ class FleetOrchestrator:
             robots_payload[rid] = {
                 "robot_id": rid,
                 "position": [round(ctrl.pos_x, 2), round(ctrl.pos_y, 2)],
+                "z": round(ctrl.pos_z, 2),
                 "yaw_deg": round(math.degrees(ctrl.yaw_rad), 1),
                 "zone": get_park_zone(ctrl.pos_x, ctrl.pos_y),
                 "task_state": ctrl.task_state,
@@ -433,7 +672,11 @@ class FleetOrchestrator:
                 }
 
         remaining_free = sum(1 for i in self.items if i["is_collectible"] and i["state"] == "FREE")
+        active_total_litter = sum(1 for i in self.items if i["state"] != "POOL_HIDDEN")
         total_binned = sum(b["collected"] for b in self.bins)
+        resting_count = sum(
+            1 for c in self.controllers if c.task_state in ("RESTING_AT_CAFE", "RETURN_TO_CAFE")
+        )
 
         payload = {
             "sim_time_s": round(self.sim_time_s, 2),
@@ -442,6 +685,8 @@ class FleetOrchestrator:
             "backpack_capacity": BACKPACK_CAPACITY,
             "robots": robots_payload,
             "vision_feeds": vision_feeds_payload,
+            "pedestrians": self.global_state.get("pedestrians", {}),
+            "backup_alert": self.latest_backup_alert,
             "strategy": {
                 "model_id": self.edge_ai_bridge.strategy_model_id,
                 "source": self.strategy_source,
@@ -452,7 +697,9 @@ class FleetOrchestrator:
                 "remaining_free_trash": remaining_free,
                 "total_carried": sum(len(c.backpack) for c in self.controllers),
                 "total_binned": total_binned,
-                "total_litter": len(self.items),
+                "total_litter": active_total_litter,
+                "resting_at_cafe": resting_count,
+                "backup_calls": self.total_backup_calls,
             },
         }
 
@@ -470,34 +717,51 @@ class FleetOrchestrator:
 
         self.sim_time_s += dt
 
-        # 1. Gather sensor reports into global map
+        # 0. Step roaming park visitors (families, couples, loners, gangs dropping fresh litter)
+        if self.pedestrians is not None:
+            self.pedestrians.step(dt)
+            ped_positions = self.pedestrians.get_pedestrian_positions()
+            for ctrl in self.controllers:
+                ctrl.pedestrian_positions = ped_positions
+
+        # 1. Gather sensor reports into global map (including pedestrian & gang zone counts)
         self.gather_sensor_reports()
 
-        # 2. Periodic high-level zone priority strategy
+        # 2. Periodic high-level zone priority strategy (Gemma-2)
         self.update_high_level_llm_strategy(dt)
 
-        # 3. Hungarian optimal target assignment (and end-of-mission unload dispatch)
+        # 3. Wake up rested Spots behind Humphry's Cafe for periodic patrol checks
+        self.dispatch_cafe_patrol_checks()
+
+        # 4. Gemma-2 Backup Call: if a robot is struggling or a gang dumps trash, send reinforcements!
+        self.check_and_dispatch_gemma_backup(dt)
+
+        # 5. Hungarian optimal target assignment (unload backpacks & rest at cafe when clear)
         self.assign_targets_with_hungarian_algorithm()
 
-        # 4. Step each Spot robot's cached A*, trot gait, arm animation, and backpack logic
+        # 6. Step each Spot robot's cached A*, terrain following, trot/crouch, arm, and backpack
         for ctrl in self.controllers:
             ctrl.step_robot_actuators(dt)
 
-        # 5. Update MuJoCo forward kinematics for all robots, then sync carried mocap litter
+        # 7. Update MuJoCo forward kinematics for all robots, then sync carried mocap litter
         self.data.qvel[:] = 0.0
         mujoco.mj_forward(self.model, self.data)
         for ctrl in self.controllers:
             ctrl.sync_carried_mocap_items()
         mujoco.mj_kinematics(self.model, self.data)
 
-        # Log mission completion once all litter is binned
+        # Log when park is currently spotless (can resume dynamically when gangs drop new litter!)
+        remaining_active = sum(1 for i in self.items if i["state"] in ("FREE", "PICKING", "CARRIED"))
         total_binned = sum(b["collected"] for b in self.bins)
-        if not self._mission_complete_logged and total_binned >= len(self.items):
-            self._mission_complete_logged = True
-            print(
-                f"[FleetOrchestrator] MISSION COMPLETE @ t={self.sim_time_s:.1f}s! "
-                f"All {total_binned}/{len(self.items)} litter items sorted into Highams Park bins!"
-            )
+        if remaining_active == 0 and total_binned > 0:
+            if not self._mission_complete_logged:
+                self._mission_complete_logged = True
+                print(
+                    f"[FleetOrchestrator @ t={self.sim_time_s:.1f}s] Park spotless! "
+                    f"{total_binned} items sorted -> Spots resting behind Humphry's Cafe."
+                )
+        else:
+            self._mission_complete_logged = False
 
         # 6. Publish throttled ZeroMQ telemetry at ~15 Hz
         self._telemetry_accum_s += dt

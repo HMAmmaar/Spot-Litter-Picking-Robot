@@ -27,16 +27,34 @@ except Exception:
     _HAS_PIL = False
 
 from edge_ai import EdgeAI_RoboticsBridge
-from environment import ParkObstacleMap, SPOT_CRUISE_ARM, SPOT_HOME_LEGS
+from environment import (
+    ParkObstacleMap,
+    SPOT_CRUISE_ARM,
+    SPOT_HOME_LEGS,
+    SPOT_STANDING_BASE_Z,
+)
 from spot_config import (
     ASTAR_REPLAN_INTERVAL_S,
     BACKPACK_CAPACITY,
     BASKET_SLOT_OFFSETS,
+    CAFE_REST_CENTER_XY,
+    CAFE_REST_FACING_YAW_DEG,
+    CAFE_REST_MAX_S,
+    CAFE_REST_MIN_S,
+    PATROL_SWEEP_TIMEOUT_S,
     WORKSPACE_ROOT,
     get_park_zone,
 )
 
 Point2D = Tuple[float, float]
+
+# Standing foot-bottom (x, y) offsets in Spot's torso local frame (all at z = -0.464m)
+SPOT_FOOT_LOCAL_XY: Tuple[Tuple[float, float], ...] = (
+    ( 0.2664,  0.1658),  # FL
+    ( 0.2664, -0.1658),  # FR
+    (-0.3293,  0.1658),  # HL
+    (-0.3293, -0.1658),  # HR
+)
 
 # 7-DOF Spot Arm joint order: (sh0, sh1, el0, el1, wr0, wr1, f1x)
 ARM_JOINT_NAMES: Tuple[str, ...] = (
@@ -58,6 +76,7 @@ ARM_POSE_BASKET_HOLD = np.array([0.0, -2.50, 1.50, 0.0, 1.15, 0.0, -0.10], dtype
 ARM_POSE_BASKET_OPEN = np.array([0.0, -2.50, 1.50, 0.0, 1.15, 0.0, -0.90], dtype=np.float64)
 ARM_POSE_BIN_CARRY = np.array([0.0, -0.58, 0.78, 0.0, 0.42, 0.0, -0.10], dtype=np.float64)
 ARM_POSE_BIN_DROP = np.array([0.0, -0.58, 0.78, 0.0, 0.42, 0.0, -1.30], dtype=np.float64)
+ARM_POSE_REST = np.array([0.0, -2.35, 2.55, 0.0, -0.45, 0.0, 0.00], dtype=np.float64)
 
 
 def _smoothstep(t: float) -> float:
@@ -68,6 +87,47 @@ def _smoothstep(t: float) -> float:
 def _lerp_pose(a: np.ndarray, b: np.ndarray, alpha: float) -> np.ndarray:
     s = _smoothstep(alpha)
     return a + (b - a) * s
+
+
+def _build_terrain_frame(
+    yaw_rad: float, normal: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Constructs an orthonormal right-handed torso frame `(fwd, left, up)` aligned to
+    the local 3D terrain surface normal `normal` while preserving heading `yaw_rad`,
+    plus its MuJoCo `[w, x, y, z]` unit quaternion.
+    """
+    up = np.asarray(normal, dtype=np.float64)
+    up_norm = float(np.linalg.norm(up))
+    if up_norm < 1e-6 or up[2] <= 0.2:
+        up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    else:
+        up = up / up_norm
+
+    raw_fwd = np.array([math.cos(yaw_rad), math.sin(yaw_rad), 0.0], dtype=np.float64)
+    fwd = raw_fwd - float(np.dot(raw_fwd, up)) * up
+    fwd_norm = float(np.linalg.norm(fwd))
+    if fwd_norm < 1e-6:
+        fwd = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    else:
+        fwd = fwd / fwd_norm
+
+    left = np.cross(up, fwd)
+    left_norm = float(np.linalg.norm(left))
+    if left_norm > 1e-6:
+        left = left / left_norm
+
+    rot_mat = np.array(
+        [
+            fwd[0], left[0], up[0],
+            fwd[1], left[1], up[1],
+            fwd[2], left[2], up[2],
+        ],
+        dtype=np.float64,
+    )
+    quat = np.zeros(4, dtype=np.float64)
+    mujoco.mju_mat2Quat(quat, rot_mat)
+    return fwd, left, up, quat
 
 
 def compute_astar_waypoints(
@@ -123,7 +183,7 @@ def compute_astar_waypoints(
     best_h = math.hypot(g_cell[0] - s_cell[0], g_cell[1] - s_cell[1])
 
     gx, gy = g_cell
-    max_expansions = 4500
+    max_expansions = max(4500, min(24000, (nx * ny) // 4))
     for _ in range(max_expansions):
         if not open_heap:
             break
@@ -240,6 +300,7 @@ class SpotAutonomousLitterController:
         items_list: List[dict],
         edge_ai_bridge: EdgeAI_RoboticsBridge,
         fleet_controllers: Optional[List["SpotAutonomousLitterController"]] = None,
+        cafe_rest_slot: Optional[Tuple[float, float, float]] = None,
     ) -> None:
         self.model = model
         self.data = data
@@ -253,6 +314,11 @@ class SpotAutonomousLitterController:
         self.edge_ai_bridge = edge_ai_bridge
         self.fleet_controllers = fleet_controllers if fleet_controllers is not None else []
         self._is_shutdown = False
+        self.cafe_rest_slot: Tuple[float, float, float] = (
+            cafe_rest_slot
+            if cafe_rest_slot is not None
+            else (CAFE_REST_CENTER_XY[0], CAFE_REST_CENTER_XY[1], CAFE_REST_FACING_YAW_DEG)
+        )
 
         # Resolve MuJoCo IDs once at init for O(1) per-frame updates
         fj_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"{self.prefix}freejoint")
@@ -272,13 +338,21 @@ class SpotAutonomousLitterController:
             jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"{self.prefix}{jn}")
             self.arm_qpos_adrs.append(int(model.jnt_qposadr[jid]))
 
-        # Pose & Gait State
+        # Pose & Gait State (full 3D terrain following)
         self.pos_x: float = float(spawn_xyz[0])
         self.pos_y: float = float(spawn_xyz[1])
-        self.base_z: float = float(spawn_xyz[2])
+        self.pos_z: float = float(obstacle_map.get_terrain_height(self.pos_x, self.pos_y))
+        self.base_z: float = self.pos_z + SPOT_STANDING_BASE_Z
         self.yaw_rad: float = math.radians(spawn_yaw_deg)
+        self.terrain_normal: np.ndarray = np.array(
+            obstacle_map.get_terrain_normal(self.pos_x, self.pos_y), dtype=np.float64
+        )
         self.gait_phase: float = 0.0
-        self.sensor_range_m: float = 95.0
+        park_diag = math.hypot(
+            obstacle_map.xmax - obstacle_map.xmin,
+            obstacle_map.ymax - obstacle_map.ymin,
+        )
+        self.sensor_range_m: float = max(95.0, park_diag)
 
         # Locomotion tuning (brisk, natural Spot trot across 90m park)
         self.max_vx: float = 2.95
@@ -305,6 +379,25 @@ class SpotAutonomousLitterController:
         self.state_timer: float = 0.0
         self.total_deposited_in_bin: int = 0
 
+        # Cafe Rest Bay, Periodic Patrol Check, Backup & Struggle State
+        try:
+            _idx_num = int(robot_id.split("_")[-1])
+        except Exception:
+            _idx_num = 0
+        self._robot_index: int = _idx_num
+        span_rest = max(1.0, CAFE_REST_MAX_S - CAFE_REST_MIN_S)
+        self.rest_duration_s: float = CAFE_REST_MIN_S + ((_idx_num * 3.5) % span_rest)
+        self.rest_timer: float = 0.0
+        self.rest_crouch_blend: float = 0.0  # 0.0 = standing, 1.0 = crouched resting at cafe
+        self.patrol_goal: Optional[Point2D] = None
+        self.patrol_timer: float = 0.0
+        self.needs_patrol_goal: bool = False
+        self.is_backup_responder: bool = False
+        self.backup_zone: Optional[str] = None
+        self.struggle_events: int = 0
+        self._struggle_decay_s: float = 0.0
+        self.pedestrian_positions: List[Point2D] = []
+
         # Smoothly tracked arm joint vector
         self.current_arm_q: np.ndarray = ARM_POSE_CRUISE.copy()
 
@@ -330,7 +423,12 @@ class SpotAutonomousLitterController:
     def reset_to_spawn(self) -> None:
         self.pos_x = float(self.spawn_xyz[0])
         self.pos_y = float(self.spawn_xyz[1])
+        self.pos_z = float(self.obstacle_map.get_terrain_height(self.pos_x, self.pos_y))
+        self.base_z = self.pos_z + SPOT_STANDING_BASE_Z
         self.yaw_rad = math.radians(self.spawn_yaw_deg)
+        self.terrain_normal = np.array(
+            self.obstacle_map.get_terrain_normal(self.pos_x, self.pos_y), dtype=np.float64
+        )
         self.gait_phase = 0.0
         self.target_item = None
         self.backpack.clear()
@@ -349,6 +447,15 @@ class SpotAutonomousLitterController:
         self.task_state = "IDLE_AWAITING_DISPATCH"
         self.state_timer = 0.0
         self.total_deposited_in_bin = 0
+        self.rest_timer = 0.0
+        self.rest_crouch_blend = 0.0
+        self.patrol_goal = None
+        self.patrol_timer = 0.0
+        self.needs_patrol_goal = False
+        self.is_backup_responder = False
+        self.backup_zone = None
+        self.struggle_events = 0
+        self._struggle_decay_s = 0.0
         self.current_arm_q = ARM_POSE_CRUISE.copy()
         self._write_pose_to_mujoco(0.0)
 
@@ -357,12 +464,72 @@ class SpotAutonomousLitterController:
             self.auto_cleanup
             and len(self.backpack) < BACKPACK_CAPACITY
             and self.target_item is None
-            and self.task_state == "IDLE_AWAITING_DISPATCH"
+            and self.task_state in ("IDLE_AWAITING_DISPATCH", "PATROL_CHECK")
+        )
+
+    def is_available_for_backup(self) -> bool:
+        """True if Spot is resting at the cafe, heading to rest, patrolling, or idle."""
+        return (
+            self.auto_cleanup
+            and len(self.backpack) < BACKPACK_CAPACITY
+            and self.target_item is None
+            and self.task_state in (
+                "RESTING_AT_CAFE",
+                "RETURN_TO_CAFE",
+                "PATROL_CHECK",
+                "IDLE_AWAITING_DISPATCH",
+            )
         )
 
     def assign_target(self, item: dict) -> None:
         self.target_item = item
         self.task_state = "APPROACH_TRASH"
+        self.patrol_goal = None
+        self.needs_patrol_goal = False
+        self.is_backup_responder = False
+        self.backup_zone = None
+        self._astar_goal = None
+        self._astar_replan_timer = ASTAR_REPLAN_INTERVAL_S
+
+    def assign_backup_target(self, item: dict, backup_zone: str) -> None:
+        """Wakes Spot from cafe rest/patrol and dispatches it urgently as Gemma-2 backup."""
+        self.target_item = item
+        self.task_state = "APPROACH_TRASH"
+        self.patrol_goal = None
+        self.needs_patrol_goal = False
+        self.rest_timer = 0.0
+        self.is_backup_responder = True
+        self.backup_zone = backup_zone
+        self._astar_goal = None
+        self._astar_replan_timer = ASTAR_REPLAN_INTERVAL_S
+
+    def send_to_cafe_rest(self) -> bool:
+        """Routes an idle, empty-backpack Spot to rest & recharge behind Humphry's Cafe."""
+        if (
+            self.auto_cleanup
+            and self.task_state == "IDLE_AWAITING_DISPATCH"
+            and len(self.backpack) == 0
+            and self.target_item is None
+        ):
+            self.task_state = "RETURN_TO_CAFE"
+            self.is_backup_responder = False
+            self.backup_zone = None
+            self.patrol_goal = None
+            self.needs_patrol_goal = False
+            self._astar_goal = None
+            self._astar_replan_timer = ASTAR_REPLAN_INTERVAL_S
+            return True
+        return False
+
+    def start_patrol_check(self, goal_xy: Point2D) -> None:
+        """Sends a rested Spot out from the cafe to sweep Highams Park for new litter."""
+        self.patrol_goal = goal_xy
+        self.patrol_timer = 0.0
+        self.rest_timer = 0.0
+        self.needs_patrol_goal = False
+        self.is_backup_responder = False
+        self.backup_zone = None
+        self.task_state = "PATROL_CHECK"
         self._astar_goal = None
         self._astar_replan_timer = ASTAR_REPLAN_INTERVAL_S
 
@@ -370,12 +537,13 @@ class SpotAutonomousLitterController:
         """If carrying >=1 item and no free litter remains, route to unload the backpack."""
         if (
             self.auto_cleanup
-            and self.task_state == "IDLE_AWAITING_DISPATCH"
+            and self.task_state in ("IDLE_AWAITING_DISPATCH", "PATROL_CHECK", "RETURN_TO_CAFE")
             and len(self.backpack) > 0
             and self.target_item is None
         ):
             self.target_bin = self._select_best_bin_for_backpack()
             self.task_state = "DELIVER_TO_BIN"
+            self.patrol_goal = None
             self._astar_goal = None
             self._astar_replan_timer = ASTAR_REPLAN_INTERVAL_S
             return True
@@ -440,12 +608,23 @@ class SpotAutonomousLitterController:
             "carried_sub_type": self.backpack[0]["sub_type"] if self.backpack else None,
             "target_bin_code": self.target_bin["code"] if self.target_bin is not None else None,
             "total_deposited": self.total_deposited_in_bin,
-            "detected_pedestrians": [],
+            "is_backup_responder": self.is_backup_responder,
+            "struggle_events": self.struggle_events,
+            "detected_pedestrians": [
+                (round(px, 1), round(py, 1))
+                for px, py in self.pedestrian_positions
+                if math.hypot(px - self.pos_x, py - self.pos_y) <= 28.0
+            ],
             "detected_items": detected_items,
         }
 
     def _get_fellow_positions(self) -> List[Point2D]:
-        return [(c.pos_x, c.pos_y) for c in self.fleet_controllers if c is not self]
+        fellows = [(c.pos_x, c.pos_y) for c in self.fleet_controllers if c is not self]
+        # Softly yield around nearby park visitors so Spots don't walk through people
+        for px, py in self.pedestrian_positions:
+            if math.hypot(px - self.pos_x, py - self.pos_y) <= 6.0:
+                fellows.append((px, py))
+        return fellows
 
     def _steer_along_cached_astar(
         self, goal_x: float, goal_y: float, stop_dist: float, dt: float
@@ -476,9 +655,10 @@ class SpotAutonomousLitterController:
             )
 
         # Advance along waypoints as we reach them
+        wp_pop_r = max(0.75, self.obstacle_map.resolution * 0.55)
         while len(self.astar_path) > 1 and math.hypot(
             self.astar_path[0][0] - self.pos_x, self.astar_path[0][1] - self.pos_y
-        ) < 0.75:
+        ) < wp_pop_r:
             self.astar_path.pop(0)
 
         wp_x, wp_y = self.astar_path[0] if self.astar_path else (goal_x, goal_y)
@@ -509,12 +689,14 @@ class SpotAutonomousLitterController:
             try:
                 tx = float(item["x"])
                 ty = float(item["y"])
-                tz = float(item.get("z", 0.005)) + 0.085
+                default_iz = self.obstacle_map.get_terrain_height(tx, ty) + 0.018
+                tz = float(item.get("z", default_iz)) + 0.085
 
-                # Spot front camera viewpoint (at Spot's nose, aimed straight down at litter)
-                nose_x = self.pos_x + math.cos(self.yaw_rad) * 0.46
-                nose_y = self.pos_y + math.sin(self.yaw_rad) * 0.46
-                nose_z = self.base_z + 0.08
+                # Spot front camera viewpoint (at Spot's live 3D nose, aimed straight down at litter)
+                body_pos = self.data.xpos[self.body_id]
+                body_rot = self.data.xmat[self.body_id].reshape(3, 3)
+                nose_world = body_pos + body_rot @ np.array([0.46, 0.0, 0.08], dtype=np.float64)
+                nose_x, nose_y, nose_z = float(nose_world[0]), float(nose_world[1]), float(nose_world[2])
 
                 dx = tx - nose_x
                 dy = ty - nose_y
@@ -581,6 +763,52 @@ class SpotAutonomousLitterController:
             elif self.task_state == "IDLE_AWAITING_DISPATCH":
                 vx, wz = 0.0, 0.0
                 target_arm_q = ARM_POSE_CRUISE
+
+            elif self.task_state == "RETURN_TO_CAFE":
+                rx, ry, r_yaw_deg = self.cafe_rest_slot
+                vx, wz, dist = self._steer_along_cached_astar(rx, ry, 0.70, dt)
+                if dist <= 0.70:
+                    vx = 0.0
+                    desired_yaw = math.radians(r_yaw_deg)
+                    yaw_err = (desired_yaw - self.yaw_rad + math.pi) % (2.0 * math.pi) - math.pi
+                    wz = max(-self.max_wz * 0.75, min(self.max_wz * 0.75, yaw_err * 3.0))
+                    if abs(yaw_err) < 0.18:
+                        wz = 0.0
+                        self.task_state = "RESTING_AT_CAFE"
+                        self.rest_timer = 0.0
+                        print(
+                            f"[{self.robot_id}] Parked & resting behind Humphry's Cafe "
+                            f"(next patrol check in {self.rest_duration_s:.0f}s)"
+                        )
+
+            elif self.task_state == "RESTING_AT_CAFE":
+                vx, wz = 0.0, 0.0
+                target_arm_q = ARM_POSE_REST
+                self.rest_timer += dt
+                if self.rest_timer >= self.rest_duration_s:
+                    # Wake up from rest to patrol Highams Park for newly dropped litter
+                    self.needs_patrol_goal = True
+                    self.rest_timer = 0.0
+
+            elif self.task_state == "PATROL_CHECK":
+                self.patrol_timer += dt
+                if self.patrol_goal is None:
+                    self.task_state = "RETURN_TO_CAFE"
+                else:
+                    px, py = self.patrol_goal
+                    vx, wz, dist = self._steer_along_cached_astar(px, py, 2.2, dt)
+                    # Gentle patrol pace while scanning the park
+                    vx *= 0.85
+                    if dist <= 2.2 or self.patrol_timer >= PATROL_SWEEP_TIMEOUT_S:
+                        # Patrol sweep clear -> head back behind Humphry's Cafe to rest
+                        self.patrol_goal = None
+                        self.patrol_timer = 0.0
+                        self.task_state = "RETURN_TO_CAFE"
+                        self._astar_goal = None
+                        self._astar_replan_timer = ASTAR_REPLAN_INTERVAL_S
+                        print(
+                            f"[{self.robot_id}] Patrol check clear -> returning behind Humphry's Cafe to rest"
+                        )
 
             elif self.task_state == "APPROACH_TRASH":
                 if self.target_item is None or self.target_item["state"] != "FREE":
@@ -803,11 +1031,19 @@ class SpotAutonomousLitterController:
                         self._dropping_item = None
                         self.gripper_held_item = None
                         deposited["state"] = "BINNED"
-                        # Tuck deposited item neatly inside the bin body
+                        # Tuck deposited item neatly inside the bin body at its 3D terrain elevation
+                        bin_z = float(
+                            self.target_bin.get(
+                                "z",
+                                self.obstacle_map.get_terrain_height(
+                                    self.target_bin["x"], self.target_bin["y"]
+                                ),
+                            )
+                        )
                         self.data.mocap_pos[deposited["mocap_id"]] = [
                             self.target_bin["x"],
                             self.target_bin["y"],
-                            0.35,
+                            bin_z + 0.35,
                         ]
                         self.target_bin["collected"] += 1
                         self.total_deposited_in_bin += 1
@@ -833,11 +1069,22 @@ class SpotAutonomousLitterController:
         # ----------------------------------------------------------------------
         # Integrate Root Motion + Hard Lake & Obstacle Collision Resolution
         # ----------------------------------------------------------------------
+        # Backup responders sprint 15% faster when called by Gemma-2 to help a teammate
+        if self.is_backup_responder and self.task_state == "APPROACH_TRASH":
+            vx *= 1.15
+
+        # Wait briefly to stand up cleanly before trotting out of cafe crouch
+        if self.rest_crouch_blend > 0.25 and self.task_state != "RESTING_AT_CAFE":
+            vx = 0.0
+            wz = 0.0
+
         speed_norm = abs(vx) + abs(wz) * 0.35
         if speed_norm > 0.02:
             cos_y, sin_y = math.cos(self.yaw_rad), math.sin(self.yaw_rad)
-            cand_x = self.pos_x + (vx * cos_y) * dt
-            cand_y = self.pos_y + (vx * sin_y) * dt
+            # Project forward speed onto horizontal plane based on current slope
+            slope_cos = max(0.55, float(self.terrain_normal[2]))
+            cand_x = self.pos_x + (vx * slope_cos * cos_y) * dt
+            cand_y = self.pos_y + (vx * slope_cos * sin_y) * dt
 
             safe_x, safe_y, slide_ang = self.obstacle_map.resolve_hard_collisions(
                 cand_x, cand_y, fellow_positions=self._get_fellow_positions()
@@ -853,8 +1100,8 @@ class SpotAutonomousLitterController:
                 self.gait_phase + gait_dir * dt * self.gait_freq * 2.0 * math.pi
             ) % (2.0 * math.pi)
 
-        # Anti-deadlock progress monitor while navigating
-        if self.task_state in ("APPROACH_TRASH", "DELIVER_TO_BIN") and self._escape_timer <= 0.0:
+        # Anti-deadlock progress monitor while navigating (+ struggle counter for Gemma-2 backup)
+        if self.task_state in ("APPROACH_TRASH", "DELIVER_TO_BIN", "RETURN_TO_CAFE", "PATROL_CHECK") and self._escape_timer <= 0.0:
             self._stuck_timer += dt
             if self._stuck_timer >= 2.2:
                 moved = math.hypot(
@@ -867,37 +1114,103 @@ class SpotAutonomousLitterController:
                     self._escape_timer = 0.45
                     self._escape_turn_dir = -self._escape_turn_dir
                     self._astar_replan_timer = ASTAR_REPLAN_INTERVAL_S
+                    if self.task_state in ("APPROACH_TRASH", "DELIVER_TO_BIN"):
+                        self.struggle_events += 1
         else:
             self._stuck_timer = 0.0
             self._last_progress_xy = (self.pos_x, self.pos_y)
+
+        # Slowly decay old struggle events once Spot is moving freely again
+        if self.struggle_events > 0:
+            self._struggle_decay_s += dt
+            if self._struggle_decay_s >= 18.0:
+                self._struggle_decay_s = 0.0
+                self.struggle_events = max(0, self.struggle_events - 1)
+
+        # Smoothly animate crouch when resting behind Humphry's Cafe (0=stand, 1=sit)
+        crouch_target = 1.0 if self.task_state == "RESTING_AT_CAFE" else 0.0
+        crouch_rate = 1.6 if crouch_target > self.rest_crouch_blend else 2.8
+        if self.rest_crouch_blend < crouch_target:
+            self.rest_crouch_blend = min(crouch_target, self.rest_crouch_blend + dt * crouch_rate)
+        elif self.rest_crouch_blend > crouch_target:
+            self.rest_crouch_blend = max(crouch_target, self.rest_crouch_blend - dt * crouch_rate)
 
         # Smoothly blend arm toward target keyframe pose
         blend = min(1.0, dt * 10.0)
         self.current_arm_q = self.current_arm_q + (target_arm_q - self.current_arm_q) * blend
 
-        # Write root, trotting legs, and 7-DOF arm angles to MuJoCo data.qpos
-        self._write_pose_to_mujoco(speed_norm)
+        # Write 3D terrain-following root pose, trotting/resting legs, and 7-DOF arm angles
+        self._write_pose_to_mujoco(speed_norm, dt=dt)
 
-    def _write_pose_to_mujoco(self, speed_norm: float) -> None:
+    def _compute_terrain_aligned_root(self, dt: float) -> Tuple[float, np.ndarray]:
+        """
+        Queries the 3D terrain heightfield and surface normal beneath Spot's 4 feet
+        so Spot climbs hills smoothly, pitches & rolls naturally with the local slope,
+        and keeps all 4 foot spheres cleanly grounded without floating or sinking.
+        """
+        raw_n = np.array(
+            self.obstacle_map.get_terrain_normal(self.pos_x, self.pos_y),
+            dtype=np.float64,
+        )
+        if dt <= 0.0:
+            self.terrain_normal = raw_n
+        else:
+            alpha = min(1.0, dt * 10.0)
+            blended = self.terrain_normal + (raw_n - self.terrain_normal) * alpha
+            n_norm = float(np.linalg.norm(blended))
+            self.terrain_normal = blended / n_norm if n_norm > 1e-6 else np.array([0.0, 0.0, 1.0])
+
+        fwd, left, up, quat = _build_terrain_frame(self.yaw_rad, self.terrain_normal)
+        nx, ny, nz = float(up[0]), float(up[1]), float(up[2])
+        crouch = _smoothstep(self.rest_crouch_blend)
+        stand_h = SPOT_STANDING_BASE_Z * (1.0 - 0.36 * crouch)
+
+        # Foot-plane center directly beneath torso along -stand_h * up
+        fc_x = self.pos_x - stand_h * nx
+        fc_y = self.pos_y - stand_h * ny
+        z_center = self.obstacle_map.get_terrain_height(fc_x, fc_y)
+        req_center = z_center + stand_h * nz
+
+        # Evaluate required torso Z at all 4 standing foot positions on the local tangent plane
+        req_feet: List[float] = []
+        for lx, ly in SPOT_FOOT_LOCAL_XY:
+            fx = fc_x + float(fwd[0]) * lx + float(left[0]) * ly
+            fy = fc_y + float(fwd[1]) * lx + float(left[1]) * ly
+            fz = self.obstacle_map.get_terrain_height(fx, fy)
+            # World z of foot = torso_z + (fwd_z*lx + left_z*ly - stand_h*nz)
+            req_feet.append(fz - (float(fwd[2]) * lx + float(left[2]) * ly) + stand_h * nz)
+
+        mean_req = 0.25 * sum(req_feet)
+        max_req = max(req_feet)
+        # On planar slopes mean_req == max_req == req_center; on convex crests/dips
+        # blending slightly toward max prevents feet or belly from clipping the mesh.
+        torso_z = max(req_center, 0.70 * mean_req + 0.30 * max_req)
+
+        self.pos_z = float(self.obstacle_map.get_terrain_height(self.pos_x, self.pos_y))
+        self.base_z = torso_z
+        return torso_z, quat
+
+    def _write_pose_to_mujoco(self, speed_norm: float, dt: float = 0.0) -> None:
         is_stepping = speed_norm > 0.03
         stride_scale = min(1.0, speed_norm / max(0.5, self.max_vx)) if is_stepping else 0.0
 
-        # Subtle realistic vertical torso bounce while trotting
-        z_bob = self.base_z + abs(math.sin(self.gait_phase)) * 0.014 * stride_scale
-        qw = math.cos(0.5 * self.yaw_rad)
-        qz = math.sin(0.5 * self.yaw_rad)
+        torso_z, quat = self._compute_terrain_aligned_root(dt)
+
+        # Subtle realistic vertical torso bounce along terrain normal while trotting
+        z_bob = torso_z + abs(math.sin(self.gait_phase)) * 0.014 * stride_scale
 
         q = self.data.qpos
         adr = self.root_qpos_adr
         q[adr] = self.pos_x
         q[adr + 1] = self.pos_y
         q[adr + 2] = z_bob
-        q[adr + 3] = qw
-        q[adr + 4] = 0.0
-        q[adr + 5] = 0.0
-        q[adr + 6] = qz
+        q[adr + 3] = float(quat[0])
+        q[adr + 4] = float(quat[1])
+        q[adr + 5] = float(quat[2])
+        q[adr + 6] = float(quat[3])
 
-        # Diagonal-pair trot gait (FL+HR in phase, FR+HL shifted by pi)
+        # Diagonal-pair trot gait (FL+HR in phase, FR+HL shifted by pi) or cafe rest crouch
+        crouch = _smoothstep(self.rest_crouch_blend)
         leg_phases = {
             "fl": 0.0,
             "hr": 0.0,
@@ -907,8 +1220,8 @@ class SpotAutonomousLitterController:
         for leg, ph_off in leg_phases.items():
             q[self.leg_qpos_adrs[f"{leg}_hx"]] = 0.0
             if not is_stepping:
-                hy = SPOT_HOME_LEGS[f"{leg}_hy"]
-                kn = SPOT_HOME_LEGS[f"{leg}_kn"]
+                hy = SPOT_HOME_LEGS[f"{leg}_hy"] + 0.38 * crouch
+                kn = SPOT_HOME_LEGS[f"{leg}_kn"] - 0.56 * crouch
             else:
                 ph = (self.gait_phase + ph_off) % (2.0 * math.pi)
                 swing = max(0.0, math.sin(ph))
